@@ -66,4 +66,12 @@ QFont editorFont();
 QColor semanticColor(SemanticColor role, bool dark);
 QColor semanticColor(SemanticColor role, const QPalette& palette);
 
+namespace HighContrast {
+bool active();
+QPalette palette(QColor background, QColor foreground, QColor highlight,
+    QColor highlightedText, QColor disabledText, QColor link);
+QColor semanticColor(SemanticColor role, const QPalette& palette);
+QString styleSheet(const QPalette& palette);
+}
+
 }  // namespace Theme

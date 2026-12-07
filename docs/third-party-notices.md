@@ -7,6 +7,7 @@
 | Qt | 安装包使用 6.8.3 | Qt DLL 和插件动态链接。安装包附带 Qt 许可与对应源码获取说明。[Qt 6.8.3 对应源码](https://download.qt.io/archive/qt/6.8/6.8.3/single/) |
 | QtKeychain | 固定提交 875f77d9f61bd97fd84cca47ce3bc71186dfbd09，Modified BSD／BSD-3-Clause | 不导出依赖源码副本；许可全文见 `licenses/third-party/qtkeychain-BSD-3-Clause.txt`；上游源码含 Frank Osterfeld 的版权声明，二进制分发时保留相关声明 |
 | libsodium | 固定 1.0.22，ISC | 不导出预编译库；许可全文见 `licenses/third-party/libsodium-ISC.txt` |
+| Scintilla | 5.6.9，Scintilla License | Windows 程序源码编辑器，随源码保留上游版权与[许可](../clients/qt/vendor/scintilla-5.6.9/License.txt)。四个 Win32 实现文件改用 `<wrl/client.h>` 以兼容 MinGW 工具链 |
 | zlib | 本地 MinGW 工具链 1.2.13，zlib License | CMake 静态链接 `ZLIB::ZLIB`；不导出预编译库，保留 `licenses/third-party/zlib.txt` |
 | 达梦 DPI／dmdbg | 达梦 DM8 开发版 Windows x64 组件 | 源码仓库不存放供应商二进制。安装包所附运行组件适用达梦原许可 |
 | Wine、旧版 Noto Sans 中文回退字体及 Lobby 素材 | 内部打包输入或私有资源 | 原有隔离边界保持不变 |

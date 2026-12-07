@@ -11,8 +11,10 @@
 #include <QEvent>
 #include <QFont>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMainWindow>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -22,6 +24,7 @@
 #include <QSaveFile>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QShowEvent>
 #include <QSyntaxHighlighter>
 #include <QTabWidget>
 #include <QTextCharFormat>
@@ -231,9 +234,16 @@ JsonDocumentEditor::JsonDocumentEditor(QWidget* parent) : QWidget(parent) {
     button(QStringLiteral("折叠全部"), [this] { source_->foldAll(true); });
     bar->addSeparator();
     button(QStringLiteral("查找"), [this] {
-        findPanel_->setVisible(!findPanel_->isVisible());
-        if (findPanel_->isVisible()) search_->setFocus();
+        if (findPanel_->isVisible()) {
+            findPanel_->hide();
+            source_->setFocus();
+        } else {
+            showFindPanel();
+        }
     });
+    bar->addSeparator();
+    button(QStringLiteral("复制 JSON"), [this] { QApplication::clipboard()->setText(currentText()); });
+    button(QStringLiteral("导出…"), [this] { exportText(false); });
     auto* menu = new QMenu(bar);
     auto* moreAction = bar->addAction(QStringLiteral("更多")); moreAction->setMenu(menu);
     if (auto* more = qobject_cast<QToolButton*>(bar->widgetForAction(moreAction))) {
@@ -247,39 +257,49 @@ JsonDocumentEditor::JsonDocumentEditor(QWidget* parent) : QWidget(parent) {
             if (parsed_.nodes[i].start <= position && parsed_.nodes[i].end >= position) index = i;
         if (index < 0) return;
         const int offset = parsed_.nodes[index].start;
-        QString path;
-        while (index > 0) {
-            QString part = parsed_.nodes[index].key;
-            part.replace('~', QStringLiteral("~0")); part.replace('/', QStringLiteral("~1"));
-            path.prepend('/' + part); index = parsed_.nodes[index].parent;
-        }
-        QApplication::clipboard()->setText(QStringLiteral("JSON Pointer: %1 · UTF-16 offset: %2").arg(path).arg(offset));
+        QApplication::clipboard()->setText(
+            QStringLiteral("JSON Pointer: %1 · UTF-16 offset: %2").arg(jsonPointerForNode(index)).arg(offset));
     });
-    menu->addAction(QStringLiteral("复制草稿"), this, [this] { QApplication::clipboard()->setText(currentText()); });
     menu->addAction(QStringLiteral("复制查询原文"), this, [this] { QApplication::clipboard()->setText(original_); });
-    menu->addAction(QStringLiteral("导出草稿…"), this, [this] { exportText(false); });
     menu->addAction(QStringLiteral("导出查询原文…"), this, [this] { exportText(true); });
+    menu->addSeparator();
     menu->addAction(QStringLiteral("恢复查询原文"), this, [this] { if (!inputLocked_) replaceText(original_); });
     sourceLayout->addWidget(bar);
     findPanel_ = new QWidget(sourcePage);
     findPanel_->setObjectName(QStringLiteral("erpJsonFindBar"));
     auto* findBar = new QHBoxLayout(findPanel_);
-    findBar->setContentsMargins(0, 0, 0, 0);
+    findBar->setContentsMargins(8, 4, 8, 4);
+    findBar->setSpacing(6);
     search_ = new QLineEdit(this); SearchField::setPrompt(search_, QStringLiteral("当前 JSON"), QStringLiteral("查找当前 JSON，不查询数据库"));
+    search_->setClearButtonEnabled(true);
     caseSensitive_ = new QCheckBox(QStringLiteral("区分大小写"), this);
     findBar->addWidget(search_, 1); findBar->addWidget(caseSensitive_);
     matchCount_ = new QLabel(this); findBar->addWidget(matchCount_);
     for (bool backwards : {true, false}) {
         auto* b = new QPushButton(backwards ? QStringLiteral("上一个") : QStringLiteral("下一个"), this);
+        b->setProperty("quietAction", true);
         findBar->addWidget(b); connect(b, &QPushButton::clicked, this, [this, backwards] { find(backwards); });
     }
+    auto* closeFind = new QToolButton(findPanel_);
+    closeFind->setObjectName(QStringLiteral("erpJsonFindClose"));
+    closeFind->setText(QStringLiteral("×"));
+    closeFind->setToolTip(QStringLiteral("关闭查找栏（Esc）"));
+    closeFind->setProperty("textButton", true);
+    connect(closeFind, &QToolButton::clicked, this, [this] {
+        findPanel_->hide();
+        source_->setFocus();
+    });
+    findBar->addWidget(closeFind);
+    auto* escapeFind = new QShortcut(QKeySequence(Qt::Key_Escape), findPanel_);
+    escapeFind->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(escapeFind, &QShortcut::activated, closeFind, &QToolButton::click);
     findPanel_->hide(); sourceLayout->addWidget(findPanel_);
     source_ = new JsonSourceEditor(sourcePage);
     highlighter_ = new JsonSyntaxHighlighter(source_->document(), palette());
     sourceLayout->addWidget(source_, 1);
     status_ = new QLabel(QStringLiteral("尚无 JSON 内容"), sourcePage);
     status_->setObjectName(QStringLiteral("erpJsonValidationStatus"));
-    status_->setContentsMargins(6, 4, 6, 4);
+    status_->setContentsMargins(8, 4, 8, 4);
     status_->setWordWrap(true); sourceLayout->addWidget(status_);
 
     auto* structurePage = new QWidget(tabs_);
@@ -294,9 +314,62 @@ JsonDocumentEditor::JsonDocumentEditor(QWidget* parent) : QWidget(parent) {
     structureBar->setToolButtonStyle(Qt::ToolButtonTextOnly);
     structureBar->addAction(QStringLiteral("展开全部"), this, [this] { tree_->expandAll(); });
     structureBar->addAction(QStringLiteral("折叠全部"), this, [this] { tree_->collapseAll(); });
+    structureBar->addSeparator();
+    structureFilter_ = new QLineEdit(structureBar);
+    structureFilter_->setObjectName(QStringLiteral("erpJsonStructureFilter"));
+    structureFilter_->setClearButtonEnabled(true);
+    structureFilter_->setMinimumWidth(160);
+    structureFilter_->setMaximumWidth(280);
+    SearchField::setPrompt(structureFilter_, QStringLiteral("筛选节点"), QStringLiteral("按已加载键名、类型或值筛选"));
+    structureBar->addWidget(structureFilter_);
+    structureBar->addSeparator();
+    auto copySelectedPath = [this] {
+        QTreeWidgetItem* item = tree_->currentItem();
+        if (item == nullptr) return;
+        const int idx = item->data(0, Qt::UserRole).toInt();
+        if (idx < 0 || idx >= parsed_.nodes.size()) return;
+        QApplication::clipboard()->setText(jsonPointerForNode(idx));
+    };
+    auto copySelectedValue = [this] {
+        QTreeWidgetItem* item = tree_->currentItem();
+        if (item == nullptr) return;
+        const int idx = item->data(0, Qt::UserRole).toInt();
+        if (idx < 0 || idx >= parsed_.nodes.size()) return;
+        const auto& node = parsed_.nodes[idx];
+        QApplication::clipboard()->setText(currentText().mid(node.start, node.end - node.start));
+    };
+    auto* copyPathAction = structureBar->addAction(QStringLiteral("复制路径"), this, copySelectedPath);
+    copyPathAction->setObjectName(QStringLiteral("erpJsonCopyPath"));
+    auto* copyValueAction = structureBar->addAction(QStringLiteral("复制值"), this, copySelectedValue);
+    copyValueAction->setObjectName(QStringLiteral("erpJsonCopyValue"));
     structureLayout->addWidget(structureBar);
     tree_ = new QTreeWidget(structurePage);
     tree_->setHeaderLabels({QStringLiteral("键／索引"), QStringLiteral("类型"), QStringLiteral("值")});
+    tree_->setAlternatingRowColors(true);
+    tree_->setUniformRowHeights(true);
+    tree_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tree_->header()->setStretchLastSection(true);
+    tree_->setColumnWidth(0, 280);
+    tree_->setColumnWidth(1, 96);
+    tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(tree_, &QTreeWidget::customContextMenuRequested, this,
+        [this, copySelectedPath, copySelectedValue](const QPoint& pos) {
+            QTreeWidgetItem* item = tree_->itemAt(pos);
+            if (item == nullptr) return;
+            tree_->setCurrentItem(item);
+            const int idx = item->data(0, Qt::UserRole).toInt();
+            if (idx < 0 || idx >= parsed_.nodes.size()) return;
+            QMenu menu(tree_);
+            menu.addAction(QStringLiteral("跳转到源码"), this, [this, idx] {
+                tabs_->setCurrentIndex(0);
+                source_->reveal(parsed_.nodes[idx].start);
+            });
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("复制路径 (JSON Pointer)"), this, copySelectedPath);
+            menu.addAction(QStringLiteral("复制值"), this, copySelectedValue);
+            menu.exec(tree_->viewport()->mapToGlobal(pos));
+        });
+    connect(structureFilter_, &QLineEdit::textChanged, this, &JsonDocumentEditor::filterStructureTree);
     structureLayout->addWidget(tree_, 1);
     tabs_->addTab(sourcePage, QStringLiteral("JSON 源码"));
     tabs_->addTab(structurePage, QStringLiteral("结构"));
@@ -325,12 +398,31 @@ JsonDocumentEditor::JsonDocumentEditor(QWidget* parent) : QWidget(parent) {
     connect(tabs_, &QTabWidget::currentChanged, this, [this](int index) {
         if (index != 0) findPanel_->hide();
     });
-    auto* shortcut = new QShortcut(QKeySequence::Find, this);
-    shortcut->setContext(Qt::WidgetWithChildrenShortcut);
-    connect(shortcut, &QShortcut::activated, this, [this] {
-        if (tabs_->currentIndex() != 0) return;
-        findPanel_->show(); search_->setFocus(); search_->selectAll();
-    });
+    findShortcut_ = new QShortcut(QKeySequence::Find, this);
+    findShortcut_->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(findShortcut_, &QShortcut::activated, this, &JsonDocumentEditor::showFindPanel);
+}
+bool JsonDocumentEditor::isSourceTabActive() const {
+    return tabs_ != nullptr && tabs_->currentIndex() == 0;
+}
+void JsonDocumentEditor::showFindPanel() {
+    if (!isSourceTabActive()) return;
+    if (source_ != nullptr) {
+        const QString selected = source_->textCursor().selectedText();
+        if (!selected.isEmpty() && !selected.contains(QChar::ParagraphSeparator)) {
+            search_->setText(selected);
+        }
+    }
+    findPanel_->show();
+    search_->setFocus();
+    search_->selectAll();
+}
+void JsonDocumentEditor::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    if (findShortcut_ != nullptr) {
+        // Avoid ambiguous Ctrl+F with MainWindow::findReplaceAction_ when hosted inside MainWindow.
+        findShortcut_->setEnabled(qobject_cast<QMainWindow*>(window()) == nullptr);
+    }
 }
 QString JsonDocumentEditor::currentText() const { return source_->toPlainText(); }
 bool JsonDocumentEditor::isModified() const { return currentText() != baseline_; }
@@ -401,13 +493,18 @@ void JsonDocumentEditor::acceptResult(quint64 revision, JsonWorkbench::Result re
         selections.append(selection); source_->setExtraSelections(selections); return;
     }
     source_->setExtraSelections({});
-    status_->setText(QStringLiteral("JSON 语法有效%1%2").arg(parsed_.duplicateKeys ? QStringLiteral(" · 存在重复键，已保留") : QString())
+    status_->setText(QStringLiteral("JSON 语法有效 · %1 字符%2%3")
+        .arg(currentText().size())
+        .arg(parsed_.duplicateKeys ? QStringLiteral(" · 存在重复键，已保留") : QString())
         .arg(parsed_.structureLimited ? QStringLiteral(" · 结构节点超限，仅显示源码") : QString()));
     source_->setStructure(parsed_.structureLimited ? QVector<JsonWorkbench::Node>{} : parsed_.nodes);
     tree_->setEnabled(!parsed_.structureLimited);
     if (!parsed_.nodes.isEmpty() && !parsed_.structureLimited) {
         auto* root = new QTreeWidgetItem(tree_, {QStringLiteral("根"), parsed_.nodes[0].type});
         root->setData(0, Qt::UserRole, 0); populateNode(root); root->setExpanded(true);
+        if (structureFilter_ != nullptr && !structureFilter_->text().trimmed().isEmpty()) {
+            filterStructureTree(structureFilter_->text());
+        }
     }
     emit changed();
 }
@@ -431,6 +528,38 @@ void JsonDocumentEditor::populateNode(QTreeWidgetItem* item) {
     if (end < children.size()) {
         auto* more = new QTreeWidgetItem(item, {QStringLiteral("加载更多…（%1/%2）").arg(end).arg(children.size())});
         more->setData(0, Qt::UserRole, -1);
+    }
+}
+QString JsonDocumentEditor::jsonPointerForNode(int index) const {
+    if (index < 0 || index >= parsed_.nodes.size()) return {};
+    QString path;
+    while (index > 0) {
+        QString part = parsed_.nodes[index].key;
+        part.replace('~', QStringLiteral("~0"));
+        part.replace('/', QStringLiteral("~1"));
+        path.prepend('/' + part);
+        index = parsed_.nodes[index].parent;
+    }
+    return path.isEmpty() ? QStringLiteral("/") : path;
+}
+void JsonDocumentEditor::filterStructureTree(const QString& term) {
+    const QString needle = term.trimmed();
+    const auto applyFilter = [&](const auto& self, QTreeWidgetItem* item) -> bool {
+        bool childMatched = false;
+        for (int i = 0; i < item->childCount(); ++i) {
+            if (self(self, item->child(i))) childMatched = true;
+        }
+        const bool selfMatched = needle.isEmpty()
+            || item->text(0).contains(needle, Qt::CaseInsensitive)
+            || item->text(1).contains(needle, Qt::CaseInsensitive)
+            || item->text(2).contains(needle, Qt::CaseInsensitive);
+        const bool visible = selfMatched || childMatched;
+        item->setHidden(!visible);
+        if (!needle.isEmpty() && childMatched) item->setExpanded(true);
+        return visible;
+    };
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
+        applyFilter(applyFilter, tree_->topLevelItem(i));
     }
 }
 void JsonDocumentEditor::find(bool backwards) {

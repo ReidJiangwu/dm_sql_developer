@@ -2,12 +2,14 @@
 
 #include "Theme.h"
 
+#include "FindReplaceDialog.h"
 #include "SaveFileDialog.h"
 #include "ResultContentPreview.h"
 #include "WrappingControlLayout.h"
 #include <QApplication>
 #include <QBuffer>
 #include <QClipboard>
+#include <QShortcut>
 #include <QToolButton>
 #include <QElapsedTimer>
 #include <QTimer>
@@ -74,6 +76,11 @@ public:
         copy->setObjectName(QStringLiteral("resultContentCopy"));
         copy->setProperty("quietAction", true);
         row->addWidget(copy);
+        find_ = new QPushButton(QStringLiteral("查找"), this);
+        find_->setObjectName(QStringLiteral("resultContentFind"));
+        find_->setToolTip(QStringLiteral("在当前预览内容中查找（Ctrl+F）"));
+        find_->setProperty("quietAction", true);
+        row->addWidget(find_);
         zoom_ = new QComboBox(this);
         zoom_->addItems({QStringLiteral("适应窗口"), "100%"});
         row->addWidget(zoom_); layout->addWidget(toolbar);
@@ -119,6 +126,10 @@ public:
             if (stack_->currentWidget() == scroll_ && !image_.isNull()) QApplication::clipboard()->setImage(image_);
             else QApplication::clipboard()->setText(stack_->currentWidget() == rich_ ? rich_->toPlainText() : text_->toPlainText());
         });
+        connect(find_, &QPushButton::clicked, this, [this] { openFind(); });
+        auto* findShortcut = new QShortcut(QKeySequence::Find, this);
+        findShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(findShortcut, &QShortcut::activated, this, [this] { openFind(); });
         render();
         loadingTimer_ = new QTimer(this);
         loadingTimer_->setInterval(250);
@@ -132,7 +143,7 @@ public:
     [[nodiscard]] bool isLoading() const { return loadingTimer_->isActive(); }
     void beginLoading() {
         retry_->hide();
-        format_->setEnabled(false); copy_->setEnabled(false); save_->setEnabled(false);
+        format_->setEnabled(false); copy_->setEnabled(false); find_->setEnabled(false); save_->setEnabled(false);
         pretty_->setEnabled(false); compact_->setEnabled(false);
         text_->clear(); stack_->setCurrentWidget(text_);
         summary_->setText(QStringLiteral("正在读取大字段内容 · 已用时 0 秒"));
@@ -140,7 +151,7 @@ public:
     }
     void setContent(QByteArray bytes) {
         loadingTimer_->stop(); bytes_ = std::move(bytes);
-        format_->setEnabled(true); copy_->setEnabled(true); save_->setEnabled(true);
+        format_->setEnabled(true); copy_->setEnabled(true); find_->setEnabled(true); save_->setEnabled(true);
         pretty_->setEnabled(true); compact_->setEnabled(true); retry_->hide();
         render();
     }
@@ -153,7 +164,8 @@ protected:
 private:
     void render() {
         const int mode = format_->currentIndex();
-        pretty_->setVisible(mode == 3); compact_->setVisible(mode == 3); zoom_->setVisible(mode == 5);
+        pretty_->setVisible(mode == 3); compact_->setVisible(mode == 3);
+        find_->setVisible(mode != 5); zoom_->setVisible(mode == 5);
         stack_->setCurrentWidget(text_); text_->clear(); image_ = {};
         summary_->setText(QStringLiteral("%1 字节 · 保存保留完整原始内容").arg(bytes_.size()));
         auto fail = [this](const QString& message) { summary_->setText(message + QStringLiteral(" 原始内容仍可保存。")); };
@@ -216,6 +228,20 @@ private:
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes_) != bytes_.size() || !file.commit())
             QMessageBox::warning(this, QStringLiteral("保存失败"), file.errorString());
     }
+    void openFind() {
+        if (isLoading() || stack_->currentWidget() == scroll_) return;
+        QWidget* target = stack_->currentWidget() == rich_
+            ? static_cast<QWidget*>(rich_) : static_cast<QWidget*>(text_);
+        if (findDialog_ == nullptr) {
+            findDialog_ = new FindReplaceDialog(this);
+            findDialog_->setTargetProvider([this]() -> QWidget* {
+                if (stack_->currentWidget() == scroll_) return nullptr;
+                return stack_->currentWidget() == rich_
+                    ? static_cast<QWidget*>(rich_) : static_cast<QWidget*>(text_);
+            });
+        }
+        findDialog_->showFor(target, false);
+    }
     QByteArray bytes_;
     const bool binary_;
     bool prettyJson_ = true;
@@ -227,7 +253,8 @@ private:
     QTextBrowser* rich_;
     QScrollArea* scroll_;
     QImage image_;
-    QPushButton *copy_, *save_, *retry_;
+    QPushButton *copy_, *find_, *save_, *retry_;
+    FindReplaceDialog* findDialog_ = nullptr;
     QTimer* loadingTimer_;
     QElapsedTimer loadingElapsed_;
 };

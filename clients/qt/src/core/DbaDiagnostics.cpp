@@ -77,13 +77,18 @@ QString DbaDiagnostics::sessionsSql() {
         "SELECT TOP 500 S.SESS_ID, "
         "CASE WHEN S.SESS_ID = SESSID() THEN '当前管理连接' ELSE '' END AS SESSION_MARK, "
         "S.USER_NAME, S.STATE, S.SQL_TEXT, "
-        "S.CLNT_IP, S.CLNT_HOST, S.APPNAME, S.CREATE_TIME, S.LAST_RECV_TIME, "
+        "S.CLNT_IP, S.CLNT_HOST, NVL(S.APPNAME, '中间件/未知应用') AS APPNAME, "
+        "S.CREATE_TIME, S.LAST_RECV_TIME, "
+        "DATEDIFF(SS, S.LAST_RECV_TIME, SYSDATE) AS DURATION_SEC, "
+        "T.STATUS AS TRX_STATUS, "
         "S.TRX_ID, S.SESS_SEQ, S.CURR_SCH, S.CLNT_TYPE, S.OSNAME, S.CONN_TYPE, "
         "S.PORT_TYPE, S.CONNECTED, "
         "CASE WHEN S.SESS_ID = SESSID() THEN 1 ELSE 0 END AS IS_SELF "
         "FROM V$SESSIONS S "
-        "ORDER BY CASE WHEN S.STATE = 'ACTIVE' THEN 0 ELSE 1 END, "
-        "S.CREATE_TIME DESC, S.SESS_ID");
+        "LEFT JOIN V$TRX T ON S.TRX_ID = T.ID "
+        "ORDER BY CASE WHEN S.STATE = 'ACTIVE' THEN 0 "
+        "WHEN T.STATUS = 'ACTIVE' THEN 1 ELSE 2 END, "
+        "S.LAST_RECV_TIME ASC, S.SESS_ID");
 }
 
 QString DbaDiagnostics::lockWaitsSql() {
@@ -139,9 +144,10 @@ QString DbaDiagnostics::activeSqlFallback() {
         "FROM V$SESSIONS WHERE STATE = 'ACTIVE' ORDER BY SESS_ID");
 }
 
-QString DbaDiagnostics::fullSessionSql(qint64 sessionId) {
-    return sessionId > 0
-        ? QStringLiteral("SELECT SF_GET_SESSION_SQL(%1) AS FULL_SQL").arg(sessionId)
+QString DbaDiagnostics::fullSessionSql(qint64 sessionId, qint64 sessionSeq) {
+    return sessionId > 0 && sessionSeq > 0
+        ? QStringLiteral("SELECT SF_GET_SESSION_SQL(SESS_ID) AS FULL_SQL FROM V$SESSIONS "
+                         "WHERE SESS_ID = %1 AND SESS_SEQ = %2").arg(sessionId).arg(sessionSeq)
         : QString();
 }
 
@@ -223,11 +229,6 @@ QString DbaDiagnostics::cancelSessionOperationSql(qint64 sessionId) {
         : QString();
 }
 
-QString DbaDiagnostics::closeSessionSql(qint64 sessionId) {
-    return sessionId > 0
-        ? QStringLiteral("CALL SP_CLOSE_SESSION(%1)").arg(sessionId) : QString();
-}
-
 bool DbaDiagnostics::isGzydDmToolsApplication(const QString& applicationName) {
     QString normalized = applicationName.trimmed();
     normalized.replace(QStringLiteral("%2F"), QStringLiteral("/"),
@@ -274,6 +275,21 @@ QString DbaDiagnostics::sessionRisk(const QString& state,
     if (normalizedState == QStringLiteral("PENDING")) return QStringLiteral("等待中");
     if (normalizedState == QStringLiteral("ACTIVE")) return QStringLiteral("活动");
     return QStringLiteral("正常");
+}
+
+QString DbaDiagnostics::sessionRiskDiagnosis(const QString& state,
+        const QString& transactionId, qint64 durationSeconds, bool managementSession) {
+    if (managementSession) return QStringLiteral("管理连接");
+    const QString normalizedState = state.trimmed().toUpper();
+    const bool transaction = hasTransaction(transactionId);
+    if ((normalizedState == QStringLiteral("ACTIVE")
+            || normalizedState == QStringLiteral("PENDING")) && durationSeconds > 30) {
+        return QStringLiteral("高危：长耗时运行");
+    }
+    if (normalizedState == QStringLiteral("IDLE") && transaction) {
+        return QStringLiteral("警告：空闲未提交事务");
+    }
+    return sessionRisk(state, transactionId, false);
 }
 
 QString DbaDiagnostics::sessionSnapshotSignature(const QString& state,

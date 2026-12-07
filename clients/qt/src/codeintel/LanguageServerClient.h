@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
@@ -13,6 +14,8 @@
 #include <QStringList>
 
 class QProcess;
+class QTimer;
+class QThread;
 class SqlEditor;
 
 struct CodeSymbol {
@@ -87,11 +90,22 @@ signals:
 private:
     struct DocumentState {
         QString uri;
-        QString text;
-        QVector<int> newlines;
-        void resetText(QString value);
-        void replaceText(int start, int end, const QString& inserted);
+        struct LineBlock {
+            int shift = 0;
+            int firstLine = 0;
+            QVector<int> offsets;
+            [[nodiscard]] int lastOffset() const { return offsets.constLast() + shift; }
+        };
+        int textLength = 0;
+        QVector<LineBlock> lineBlocks;
+        void resetText(const QString& text);
+        void applyEdit(int start, int end, const QString& inserted);
+        [[nodiscard]] qsizetype lineBlockAt(int offset) const;
         [[nodiscard]] QJsonObject positionAt(int offset) const;
+        QVector<CodeSymbol> symbols;
+        qint64 symbolVersion = -1;
+        QJsonArray pendingEdits;
+        qsizetype pendingEditUnits = 0;
         QString connectionId;
         qint64 version = 1;
         bool opened = false;
@@ -140,9 +154,12 @@ private:
     void sendSqlCatalogChanges(const QString& profileId, const QJsonArray& changed);
     void sendSqlUpsert(const DocumentState& state, const QJsonArray& objects);
     void closeDocument(SqlEditor* editor);
-    void documentChanged(SqlEditor* editor, int position, int charsRemoved, int charsAdded);
+    void flushDocumentChanges(DocumentState& state);
+    void flushAllDocumentChanges();
+    void documentChanged(SqlEditor* editor, int position, int charsRemoved, int charsAdded,
+        const QString& nativeInsertion);
     void consumeOutput();
-    void handleMessage(const QJsonObject& message);
+    void handleMessage(const QJsonObject& message, QVector<CodeSymbol> decodedSymbols);
     void sendNotification(const QString& method, QJsonObject params);
     void sendMetadataBatches(const QString& method, QJsonObject params,
         const QString& field, const QJsonArray& values);
@@ -158,6 +175,10 @@ private:
     [[nodiscard]] static QJsonObject objectJson(const MetadataObject& object);
 
     QProcess* process_ = nullptr;
+    QThread* decoderThread_ = nullptr;
+    QObject* decoder_ = nullptr;
+    quint64 processGeneration_ = 0;
+    QTimer* documentChangeTimer_ = nullptr;
     QByteArray readBuffer_;
     QByteArray stderrTail_;
     QHash<SqlEditor*, DocumentState> documents_;
@@ -183,4 +204,5 @@ private:
     qint64 shutdownRequestId_ = 0;
     bool initialized_ = false;
     bool stopping_ = false;
+    int restartAttempts_ = 0;
 };

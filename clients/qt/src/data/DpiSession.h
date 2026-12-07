@@ -1,4 +1,6 @@
 #pragma once
+
+#include <functional>
 #include "../core/ProductFeatures.h"
 
 #include "../core/ConnectionProfile.h"
@@ -113,6 +115,7 @@ signals:
     void lobFileFinished(LobFileResult result);
     void planBatchReady(QueryBatch batch);
     void scriptOutput(QString text);
+    void bindOutput(quint64 executionId, QString name, QString text, bool isNull);
     void scriptOutputStateChanged(bool enabled, bool success, QString detail);
     void availableSchemasChanged(QStringList schemas, bool success, QString detail);
     void currentSchemaChanged(QString schema, bool success, QString detail);
@@ -180,13 +183,14 @@ private:
     void emitBatch(QueryBatch batch);
     [[nodiscard]] ResultSetIdentity currentResultSetIdentity(int statementResultIndex) const;
     void clearConnection(bool graceful = true);
-    void prepareCurrentResult(qint64 elapsedMs);
+    void prepareCurrentResult(qint64 elapsedMs, const QString& diagnosticPlan = {});
     void fetchBatch(qint64 elapsedMs = 0);
     void advanceResult(qint64 elapsedMs = 0);
     void emitExecutionFinished(bool success, int errorCode = 0, const QString& error = QString(),
         bool isPlan = false, bool cancelled = false, const QString& failureDetail = {});
     void emitExecutionStart(const QString& operation, bool isPlan, quint64 executionId = 0);
     [[nodiscard]] bool refreshTransactionState();
+    void readTestRoutineCalls(TestExecutionResult& execution);
     void updateTransactionStateAfterExecution(bool success);
     [[nodiscard]] bool validateConnection();
     [[nodiscard]] bool connectionIsBroken(const SessionError& error) const;
@@ -233,6 +237,7 @@ private:
         qint64 startMs = 0;
         QElapsedTimer timer;
         bool summaryEmitted = false;
+        std::function<void()> publishBindOutputs;
         bool planMode = false;
     };
     bool restoreExecution(quint64 executionId);
@@ -258,6 +263,7 @@ private:
     int resultIndex_ = 0;
     ResultEditContext editContext_;
     QString currentSql_;
+    std::function<void()> publishBindOutputs_;
     bool planMode_ = false;
     bool executionInProgress_ = false;
     QString executionOperation_;

@@ -14,11 +14,9 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
-#include <QTextCursor>
-#include <QTextDocumentFragment>
-#include <QTextBlock>
 #include <QToolTip>
 #include <QTimer>
+#include <QThread>
 #include <QUuid>
 #include <utility>
 #include <algorithm>
@@ -50,12 +48,18 @@ QVector<CodeSymbol> parseSymbols(const QJsonArray& values) {
         symbol.visibility = value.value(QStringLiteral("visibility")).toString();
         symbol.kind = value.value(QStringLiteral("kind")).toInt();
         symbol.sourceOrder = value.value(QStringLiteral("sourceOrder")).toInt();
-        symbol.line = start.value(QStringLiteral("line")).toInt();
-        symbol.column = start.value(QStringLiteral("character")).toInt();
+        symbol.line = value.value(QStringLiteral("line")).toInt(start.value(QStringLiteral("line")).toInt());
+        symbol.column = value.value(QStringLiteral("column")).toInt(start.value(QStringLiteral("character")).toInt());
         symbol.children = parseSymbols(value.value(QStringLiteral("children")).toArray());
         symbols.append(std::move(symbol));
     }
     return symbols;
+}
+
+void shiftSymbolLines(CodeSymbol& symbol, int shift) {
+    symbol.line += shift;
+    symbol.sourceOrder += shift;
+    for (auto& child : symbol.children) shiftSymbolLines(child, shift);
 }
 }
 
@@ -67,6 +71,15 @@ LanguageServerClient* LanguageServerClient::instance() {
 
 LanguageServerClient::LanguageServerClient(QObject* parent)
     : QObject(parent), process_(new QProcess(this)) {
+    decoderThread_ = new QThread(this);
+    decoder_ = new QObject;
+    decoder_->moveToThread(decoderThread_);
+    connect(decoderThread_, &QThread::finished, decoder_, &QObject::deleteLater);
+    decoderThread_->start();
+    documentChangeTimer_ = new QTimer(this);
+    documentChangeTimer_->setSingleShot(true);
+    documentChangeTimer_->setInterval(140);
+    connect(documentChangeTimer_, &QTimer::timeout, this, &LanguageServerClient::flushAllDocumentChanges);
     process_->setProcessChannelMode(QProcess::SeparateChannels);
     connect(process_, &QProcess::started, this, &LanguageServerClient::beginInitialize);
     connect(process_, &QProcess::readyReadStandardOutput,
@@ -89,6 +102,8 @@ LanguageServerClient::LanguageServerClient(QObject* parent)
                 reason += QStringLiteral("；Rust 运行异常");
             }
             initialized_ = false;
+            ++processGeneration_;
+            readBuffer_.clear();
             const QList<SqlEditor*> queuedEditors = queuedFormatting_.keys();
             queuedFormatting_.clear();
             for (SqlEditor* editor : queuedEditors) {
@@ -104,7 +119,7 @@ LanguageServerClient::LanguageServerClient(QObject* parent)
             const auto definitions = pendingDefinitions_;
             pendingDefinitions_.clear();
             for (const auto& pending : definitions) {
-                if (pending.editor && pending.editor->textCursor().position() == pending.cursorPosition) {
+                if (pending.editor && pending.editor->cursorOffset() == pending.cursorPosition) {
                     pending.editor->showCompletionStatus(QStringLiteral("代码智能服务已退出，未执行定义跳转。"));
                 }
             }
@@ -113,6 +128,15 @@ LanguageServerClient::LanguageServerClient(QObject* parent)
             pendingRoutineRequests_.clear();
             for (auto iterator = documents_.begin(); iterator != documents_.end(); ++iterator) {
                 iterator->opened = false;
+            }
+            if (!stopping_ && restartAttempts_ < 3) {
+                ++restartAttempts_;
+                const int delayMs = 500 * restartAttempts_;
+                QTimer::singleShot(delayMs, this, [this]() {
+                    if (!stopping_ && process_->state() == QProcess::NotRunning) {
+                        startProcess();
+                    }
+                });
             }
         });
     connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
@@ -126,6 +150,8 @@ LanguageServerClient::LanguageServerClient(QObject* parent)
 }
 
 LanguageServerClient::~LanguageServerClient() {
+    decoderThread_->quit();
+    decoderThread_->wait();
     if (process_->state() == QProcess::NotRunning) return;
     process_->terminate();
     if (!process_->waitForFinished(1'000)) {
@@ -221,12 +247,11 @@ void LanguageServerClient::registerEditor(SqlEditor* editor) {
     DocumentState state;
     state.uri = QStringLiteral("untitled:reiddmtools/%1.sql")
         .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    state.resetText(editor->toPlainText());
     state.connectionId = defaultConnectionId_;
     documents_.insert(editor, state);
-    connect(editor->document(), &QTextDocument::contentsChange, this,
-        [this, editor](int position, int removed, int added) {
-            documentChanged(editor, position, removed, added);
+    connect(editor, &SqlEditor::textEdited, this,
+        [this, editor](int position, int removed, int added, const QString& inserted) {
+            documentChanged(editor, position, removed, added, inserted);
         });
     connect(editor, &QObject::destroyed, this, [this, editor]() {
         queuedFormatting_.remove(editor);
@@ -239,14 +264,19 @@ void LanguageServerClient::registerEditor(SqlEditor* editor) {
 void LanguageServerClient::openDocument(SqlEditor* editor) {
     auto iterator = documents_.find(editor);
     if (iterator == documents_.end() || iterator->opened || !initialized_) return;
-    iterator->resetText(editor->toPlainText());
+    const QString text = editor->toPlainText();
+    iterator->symbols.clear();
+    iterator->symbolVersion = -1;
+    iterator->pendingEdits = QJsonArray{};
+    iterator->pendingEditUnits = 0;
+    iterator->resetText(text);
     if (iterator->isolatedMetadata) sendSqlMetadata(*iterator);
     sendNotification(QStringLiteral("textDocument/didOpen"), QJsonObject{
         {QStringLiteral("textDocument"), QJsonObject{
             {QStringLiteral("uri"), iterator->uri},
             {QStringLiteral("languageId"), QStringLiteral("dm-sql")},
             {QStringLiteral("version"), iterator->version},
-            {QStringLiteral("text"), iterator->text},
+            {QStringLiteral("text"), text},
         }},
         {QStringLiteral("connectionId"), iterator->connectionId},
     });
@@ -275,38 +305,50 @@ void LanguageServerClient::closeDocument(SqlEditor* editor) {
 }
 
 void LanguageServerClient::documentChanged(
-    SqlEditor* editor, int position, int charsRemoved, int charsAdded) {
+    SqlEditor* editor, int position, int charsRemoved, int charsAdded, const QString& nativeInsertion) {
     auto iterator = documents_.find(editor);
     if (iterator == documents_.end()) return;
-    const int start = qBound(0, position, iterator->text.size());
-    const int oldEnd = qBound(start, start + charsRemoved, iterator->text.size());
-    const int length = editor->document()->characterCount() - 1;
-    QTextCursor changed(editor->document());
-    changed.setPosition(qMin(start, length));
-    changed.setPosition(qMin(start + charsAdded, length), QTextCursor::KeepAnchor);
-    // A full replacement (opening a package) needs no intermediate rich-text fragment.
-    const QString inserted = start == 0 && changed.selectionEnd() == length
-        ? editor->toPlainText() : changed.selection().toPlainText();
-    ++iterator->version;
-    if (initialized_ && iterator->opened) {
-        sendNotification(QStringLiteral("textDocument/didChange"), QJsonObject{
-            {QStringLiteral("textDocument"), QJsonObject{
-                {QStringLiteral("uri"), iterator->uri},
-                {QStringLiteral("version"), iterator->version},
-            }},
-            {QStringLiteral("contentChanges"), QJsonArray{
-                QJsonObject{
-                    {QStringLiteral("range"), QJsonObject{
-                        {QStringLiteral("start"), iterator->positionAt(start)},
-                        {QStringLiteral("end"), iterator->positionAt(oldEnd)},
-                    }},
-                    {QStringLiteral("text"), inserted},
-                },
-            }},
-            {QStringLiteral("connectionId"), iterator->connectionId},
-        });
+    if (!initialized_ || !iterator->opened) {
+        ++iterator->version;
+        return;
     }
-    iterator->replaceText(start, oldEnd, inserted);
+    const int start = qBound(0, position, iterator->textLength);
+    const int oldEnd = qBound(start, start + charsRemoved, iterator->textLength);
+    const QString inserted = nativeInsertion.isNull() && charsAdded > 0
+        ? editor->textRange(start, start + charsAdded) : nativeInsertion;
+    // Bound each batch without changing the order or version of its edits.
+    if (iterator->pendingEditUnits + inserted.size() > 256 * 1024
+            || iterator->pendingEdits.size() >= 128)
+        flushDocumentChanges(*iterator);
+    ++iterator->version;
+    iterator->pendingEdits.append(QJsonObject{
+        {QStringLiteral("range"), QJsonObject{
+            {QStringLiteral("start"), iterator->positionAt(start)},
+            {QStringLiteral("end"), iterator->positionAt(oldEnd)},
+        }},
+        {QStringLiteral("text"), inserted},
+    });
+    iterator->pendingEditUnits += inserted.size();
+    iterator->applyEdit(start, oldEnd, inserted);
+    if (!documentChangeTimer_->isActive()) documentChangeTimer_->start();
+}
+
+void LanguageServerClient::flushDocumentChanges(DocumentState& state) {
+    if (!initialized_ || !state.opened || state.pendingEdits.isEmpty()) return;
+    QJsonArray edits = std::exchange(state.pendingEdits, QJsonArray{});
+    state.pendingEditUnits = 0;
+    sendNotification(QStringLiteral("textDocument/didChange"), QJsonObject{
+        {QStringLiteral("textDocument"), QJsonObject{
+            {QStringLiteral("uri"), state.uri},
+            {QStringLiteral("version"), state.version},
+        }},
+        {QStringLiteral("contentChanges"), edits},
+        {QStringLiteral("connectionId"), state.connectionId},
+    });
+}
+
+void LanguageServerClient::flushAllDocumentChanges() {
+    for (auto& state : documents_) flushDocumentChanges(state);
 }
 
 bool LanguageServerClient::requestCompletions(SqlEditor* editor) {
@@ -319,13 +361,13 @@ bool LanguageServerClient::requestCompletions(SqlEditor* editor) {
         {QStringLiteral("textDocument"), QJsonObject{
             {QStringLiteral("uri"), iterator->uri},
         }},
-        {QStringLiteral("position"), iterator->positionAt(editor->textCursor().position())},
+        {QStringLiteral("position"), iterator->positionAt(editor->cursorOffset())},
     });
     for (auto pending = pendingCompletions_.begin(); pending != pendingCompletions_.end();) {
         if (pending->editor == editor) pending = pendingCompletions_.erase(pending);
         else ++pending;
     }
-    pendingCompletions_.insert(id, PendingCompletion{editor, iterator->version, editor->textCursor().position()});
+    pendingCompletions_.insert(id, PendingCompletion{editor, iterator->version, editor->cursorOffset()});
     return true;
 }
 
@@ -347,7 +389,7 @@ bool LanguageServerClient::requestSignatureHelp(SqlEditor* editor) {
         {QStringLiteral("textDocument"), QJsonObject{
             {QStringLiteral("uri"), iterator->uri},
         }},
-        {QStringLiteral("position"), iterator->positionAt(editor->textCursor().position())},
+        {QStringLiteral("position"), iterator->positionAt(editor->cursorOffset())},
     });
     pendingSignatures_.insert(id, PendingCompletion{editor, iterator->version});
     return true;
@@ -380,9 +422,9 @@ bool LanguageServerClient::requestFormatting(SqlEditor* editor, int start, int e
         startProcess();
         return process_->state() != QProcess::NotRunning;
     }
-    const int boundedStart = qBound(0, start, iterator->text.size());
-    const int boundedEnd = qBound(boundedStart, end, iterator->text.size());
-    const bool range = boundedStart != 0 || boundedEnd != iterator->text.size();
+    const int boundedStart = qBound(0, start, iterator->textLength);
+    const int boundedEnd = qBound(boundedStart, end, iterator->textLength);
+    const bool range = boundedStart != 0 || boundedEnd != iterator->textLength;
     QJsonObject params{
         {QStringLiteral("textDocument"), QJsonObject{
             {QStringLiteral("uri"), iterator->uri},
@@ -416,13 +458,28 @@ bool LanguageServerClient::requestDefinition(SqlEditor* editor, bool openObjectI
         if (pending->editor == editor) pending = pendingDefinitions_.erase(pending);
         else ++pending;
     }
-    const int position = editor->textCursor().position();
+    const int position = editor->cursorOffset();
     const qint64 id = sendRequest(QStringLiteral("textDocument/definition"), QJsonObject{
         {QStringLiteral("textDocument"), QJsonObject{{QStringLiteral("uri"), state->uri}}},
         {QStringLiteral("position"), state->positionAt(position)},
     });
     pendingDefinitions_.insert(id, {editor, state->version, position,
-        openObjectIfMissing, editor->isVisible() || editor->hasFocus()});
+        openObjectIfMissing, editor->isVisible() || editor->hasEditorFocus()});
+    QTimer::singleShot(8'000, this, [this, id]() {
+        if (!pendingDefinitions_.contains(id)) return;
+        const PendingDefinition pending = pendingDefinitions_.take(id);
+        if (!pending.editor) return;
+        if (pending.openObjectIfMissing) {
+            const QStringList parts = pending.editor->objectReferenceAtPosition(
+                pending.cursorPosition, false, true);
+            if (!parts.isEmpty()) {
+                emit pending.editor->objectNavigationRequested(parts);
+                return;
+            }
+        }
+        pending.editor->showCompletionStatus(QStringLiteral("转到定义超时，请稍后重试。"));
+        emit definitionFinished(pending.editor, false);
+    });
     return true;
 }
 
@@ -445,12 +502,22 @@ bool LanguageServerClient::requestDocumentSymbols(SqlEditor* editor) {
             ++pending;
         }
     }
-    const qint64 id = sendRequest(QStringLiteral("textDocument/documentSymbol"), QJsonObject{
-        {QStringLiteral("textDocument"), QJsonObject{
-            {QStringLiteral("uri"), iterator->uri},
-        }},
-    });
+    QJsonObject params{
+        {QStringLiteral("textDocument"), QJsonObject{{QStringLiteral("uri"), iterator->uri}}},
+        {QStringLiteral("reidDelta"), true},
+    };
+    if (iterator->symbolVersion >= 0)
+        params.insert(QStringLiteral("reidSymbolVersion"), iterator->symbolVersion);
+    const qint64 id = sendRequest(QStringLiteral("textDocument/documentSymbol"), params);
     pendingSymbols_.insert(id, PendingSymbols{editor, iterator->version});
+    QTimer::singleShot(15'000, this, [this, id]() {
+        if (!pendingSymbols_.contains(id)) return;
+        const PendingSymbols pending = pendingSymbols_.take(id);
+        if (pending.editor) {
+            emit documentSymbolsFailed(pending.editor,
+                QStringLiteral("成员解析超时，请刷新包重试。"), pending.version);
+        }
+    });
     return true;
 }
 
@@ -509,6 +576,7 @@ void LanguageServerClient::setDefaultConnection(QString connectionId) {
     defaultConnectionId_ = std::move(connectionId);
     for (auto iterator = documents_.begin(); iterator != documents_.end(); ++iterator) {
         if (iterator->isolatedMetadata) continue;
+        flushDocumentChanges(*iterator);
         iterator->connectionId = defaultConnectionId_;
         if (!initialized_ || !iterator->opened) continue;
         ++iterator->version;
@@ -531,6 +599,7 @@ void LanguageServerClient::bindSqlEditor(SqlEditor* editor, const QString& profi
         if (invalidateExisting) invalidateSqlMetadata(editor);
         return;
     }
+    flushDocumentChanges(*state);
     state->isolatedMetadata = true;
     editor->setProperty("sqlCompletionIsolated", true);
     state->profileId = profileId;
@@ -614,6 +683,7 @@ void LanguageServerClient::sendSqlMetadata(const DocumentState& state) {
 void LanguageServerClient::invalidateSqlMetadata(SqlEditor* editor) {
     auto state = documents_.find(editor);
     if (state == documents_.end() || !state->isolatedMetadata) return;
+    flushDocumentChanges(*state);
     ++state->metadataGeneration;
     ++state->version;
     state->objects.clear();
@@ -660,7 +730,7 @@ void LanguageServerClient::applySqlColumns(SqlEditor* editor, quint64 generation
         {QStringLiteral("columns"), values}});
     sendSqlUpsert(*state, QJsonArray{state->objects.value(key)});
     if (columns.isEmpty()) editor->showCompletionStatus(QStringLiteral("未找到可见字段，请检查对象名、Schema 和权限。"));
-    else if (editor->hasFocus() && !editor->property("completionDismissed").toBool()) (void)requestCompletions(editor);
+    else if (editor->hasEditorFocus() && !editor->property("completionDismissed").toBool()) (void)requestCompletions(editor);
 }
 
 void LanguageServerClient::resetMetadata(const QString& connectionId, quint64 generation,
@@ -746,7 +816,7 @@ void LanguageServerClient::upsertColumns(const QString& connectionId, quint64 ge
     if (newObject) sendSqlCatalogChanges(connectionId, QJsonArray{object});
     const QList<SqlEditor*> editors = documents_.keys();
     for (SqlEditor* editor : editors) {
-        if (editor != nullptr && editor->hasFocus() && !editor->property("completionDismissed").toBool()) {
+        if (editor != nullptr && editor->hasEditorFocus() && !editor->property("completionDismissed").toBool()) {
             if (columns.isEmpty()) editor->showCompletionStatus(QStringLiteral("未找到可见字段，请检查对象与权限。"));
             else (void)requestCompletions(editor);
         }
@@ -802,7 +872,7 @@ void LanguageServerClient::upsertRoutines(const QString& connectionId, quint64 g
     sendSqlCatalogChanges(connectionId, QJsonArray{object});
     const QList<SqlEditor*> editors = documents_.keys();
     for (SqlEditor* editor : editors) {
-        if (editor != nullptr && editor->hasFocus() && !editor->property("completionDismissed").toBool()) {
+        if (editor != nullptr && editor->hasEditorFocus() && !editor->property("completionDismissed").toBool()) {
             if (targets.isEmpty()) editor->showCompletionStatus(QStringLiteral("未找到可见的包成员。"));
             else (void)requestCompletions(editor);
         }
@@ -842,15 +912,33 @@ void LanguageServerClient::consumeOutput() {
         bytes += headerEnd + 4 + length;
         const QByteArray body = readBuffer_.mid(headerEnd + 4, length);
         readBuffer_.remove(0, headerEnd + 4 + length);
-        QJsonParseError error;
-        const QJsonDocument document = QJsonDocument::fromJson(body, &error);
-        if (error.error == QJsonParseError::NoError && document.isObject()) {
-            handleMessage(document.object());
-        }
+        const auto generation = processGeneration_;
+        const QList<qint64> symbolRequests = pendingSymbols_.keys();
+        QMetaObject::invokeMethod(decoder_, [this, body, generation, symbolRequests] {
+            QJsonParseError error;
+            const QJsonDocument document = QJsonDocument::fromJson(body, &error);
+            if (error.error != QJsonParseError::NoError || !document.isObject()) return;
+            QJsonObject message = document.object();
+            QVector<CodeSymbol> symbols;
+            if (symbolRequests.contains(message.value(QStringLiteral("id")).toInteger())) {
+                const auto result = message.value(QStringLiteral("result"));
+                if (result.isArray()) {
+                    symbols = parseSymbols(result.toArray());
+                    message.insert(QStringLiteral("result"), QJsonArray{});
+                } else if (result.isObject()) {
+                    auto update = result.toObject();
+                    symbols = parseSymbols(update.take(QStringLiteral("items")).toArray());
+                    message.insert(QStringLiteral("result"), update);
+                }
+            }
+            QMetaObject::invokeMethod(this, [this, generation, message, symbols = std::move(symbols)]() mutable {
+                if (generation == processGeneration_) handleMessage(message, std::move(symbols));
+            }, Qt::QueuedConnection);
+        }, Qt::QueuedConnection);
     }
 }
 
-void LanguageServerClient::handleMessage(const QJsonObject& message) {
+void LanguageServerClient::handleMessage(const QJsonObject& message, QVector<CodeSymbol> decodedSymbols) {
     if (!message.contains(QStringLiteral("id"))) {
         const QString method = message.value(QStringLiteral("method")).toString();
         if (method == QStringLiteral("reid/metadata/rejected")) {
@@ -947,6 +1035,7 @@ void LanguageServerClient::handleMessage(const QJsonObject& message) {
             return;
         }
         sendNotification(QStringLiteral("initialized"), {});
+        restartAttempts_ = 0;
         if (!formatterProfile_.isEmpty()) {
             setFormatterProfile(formatterProfile_);
         }
@@ -1004,7 +1093,7 @@ void LanguageServerClient::handleMessage(const QJsonObject& message) {
             return;
         }
         const QJsonArray edits = message.value(QStringLiteral("result")).toArray();
-        if (pending.sourceDisplay && pending.editor->document()->isModified()) {
+        if (pending.sourceDisplay && pending.editor->isTextModified()) {
             emit formattingFinished(pending.editor.data(), false,
                 QStringLiteral("文档已修改，保留当前内容。"));
             return;
@@ -1013,25 +1102,17 @@ void LanguageServerClient::handleMessage(const QJsonObject& message) {
             const QString replacement = edits.first().toObject()
                 .value(QStringLiteral("newText")).toString();
             if (pending.sourceDisplay) {
-                const int position = pending.editor->textCursor().position();
+                const int position = pending.editor->cursorOffset();
                 pending.editor->setProperty("formattingSourceDisplay", true);
                 pending.editor->setPlainText(replacement);
-                pending.editor->document()->setModified(false);
+                pending.editor->setTextModified(false);
                 pending.editor->setProperty("sourceDisplayFormatted", true);
                 pending.editor->setProperty("formattingSourceDisplay", false);
-                QTextCursor cursor(pending.editor->document());
-                cursor.setPosition(qMin(position, replacement.size()));
-                pending.editor->setTextCursor(cursor);
+                const int bounded = qMin(position, pending.editor->textLength());
+                pending.editor->selectTextRange(bounded, bounded);
             } else {
-                QTextCursor cursor(pending.editor->document());
-                cursor.beginEditBlock();
-                cursor.setPosition(pending.start);
-                cursor.setPosition(
-                    qMin(pending.end, pending.editor->toPlainText().size()),
-                    QTextCursor::KeepAnchor);
-                cursor.insertText(replacement);
-                cursor.endEditBlock();
-                pending.editor->setTextCursor(cursor);
+                pending.editor->replaceTextRange(pending.start,
+                    qMin(pending.end, pending.editor->textLength()), replacement);
             }
         }
         emit formattingFinished(pending.editor.data(), true,
@@ -1045,8 +1126,8 @@ void LanguageServerClient::handleMessage(const QJsonObject& message) {
         SqlEditor* editor = pending.editor;
         const auto state = documents_.constFind(editor);
         if (state == documents_.constEnd() || state->version != pending.version
-                || editor->textCursor().position() != pending.cursorPosition
-                || (pending.requiresFocus && !editor->hasFocus())) return;
+                || editor->cursorOffset() != pending.cursorPosition
+                || (pending.requiresFocus && !editor->hasEditorFocus())) return;
         if (message.contains(QStringLiteral("error"))) {
             editor->showCompletionStatus(QStringLiteral("转到定义失败：%1").arg(
                 message.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString()));
@@ -1058,23 +1139,16 @@ void LanguageServerClient::handleMessage(const QJsonObject& message) {
         const auto offset = [editor](const QJsonObject& point) {
             const int line = point.value(QStringLiteral("line")).toInt(-1);
             const int column = point.value(QStringLiteral("character")).toInt(-1);
-            const QTextBlock block = editor->document()->findBlockByNumber(line);
-            return block.isValid() && column >= 0 && column <= block.text().size()
-                ? block.position() + column : -1;
+            return editor->offsetAtLineColumn(line, column);
         };
         const int start = offset(range.value(QStringLiteral("start")).toObject());
         const int end = offset(range.value(QStringLiteral("end")).toObject());
         const bool found = location.value(QStringLiteral("uri")).toString() == state->uri
             && start >= 0 && end > start;
         if (found) {
-            QTextCursor cursor(editor->document());
-            cursor.setPosition(start);
-            cursor.setPosition(end, QTextCursor::KeepAnchor);
-            editor->setTextCursor(cursor);
-            editor->ensureCursorVisible();
-            editor->centerCursor();
+            editor->selectTextRange(start, end, true);
         } else if (pending.openObjectIfMissing) {
-            const QStringList parts = SqlEditor::objectReferenceAt(state->text, pending.cursorPosition);
+            const QStringList parts = editor->objectReferenceAtPosition(pending.cursorPosition, false, true);
             if (!parts.isEmpty()) emit editor->objectNavigationRequested(parts);
         } else {
             editor->showCompletionStatus(QStringLiteral("当前源码中未找到可确定的定义。"));
@@ -1085,16 +1159,80 @@ void LanguageServerClient::handleMessage(const QJsonObject& message) {
     if (pendingSymbols_.contains(id)) {
         const PendingSymbols pending = pendingSymbols_.take(id);
         if (pending.editor.isNull()) return;
-        const auto state = documents_.constFind(pending.editor.data());
-        if (state == documents_.constEnd() || state->version != pending.version) return;
+        auto state = documents_.find(pending.editor.data());
+        if (state == documents_.end() || state->version != pending.version) return;
         if (message.contains(QStringLiteral("error"))) {
             emit documentSymbolsFailed(pending.editor.data(),
                 message.value(QStringLiteral("error")).toObject().value(QStringLiteral("message"))
                     .toString(QStringLiteral("成员解析失败，请刷新包重试。")), pending.version);
             return;
         }
-        emit documentSymbolsReady(pending.editor.data(),
-            parseSymbols(message.value(QStringLiteral("result")).toArray()), pending.version);
+        const auto result = message.value(QStringLiteral("result"));
+        if (result.isArray()) {
+            state->symbols = std::move(decodedSymbols);
+            state->symbolVersion = -1;
+        } else {
+            const QJsonObject update = result.toObject();
+            const qint64 version = update.value(QStringLiteral("version")).toInteger(-1);
+            const qint64 base = update.value(QStringLiteral("baseVersion")).toInteger(-1);
+            if (version != pending.version) {
+                emit documentSymbolsFailed(pending.editor.data(),
+                    QStringLiteral("成员回复版本不匹配，请刷新重试。"), pending.version);
+                return;
+            }
+            if (base < 0) {
+                state->symbols = std::move(decodedSymbols);
+            } else {
+                const auto resetSnapshot = [&] {
+                    state->symbolVersion = -1;
+                    state->symbols.clear();
+                    if (!requestDocumentSymbols(pending.editor.data())) {
+                        emit documentSymbolsFailed(pending.editor.data(),
+                            QStringLiteral("无法重新同步成员列表，请刷新重试。"), pending.version);
+                    }
+                };
+                if (base != state->symbolVersion) {
+                    resetSnapshot();
+                    return;
+                }
+                if (!update.value(QStringLiteral("unchanged")).toBool()) {
+                    const auto start = update.value(QStringLiteral("start")).toInteger(-1);
+                    const auto remove = update.value(QStringLiteral("remove")).toInteger(-1);
+                    QVector<CodeSymbol> parent;
+                    if (update.contains(QStringLiteral("parent"))) {
+                        parent = parseSymbols(QJsonArray{update.value(QStringLiteral("parent"))});
+                        if (parent.size() != 1 || state->symbols.size() != 1
+                                || parent.constFirst().symbolId != state->symbols.constFirst().symbolId) {
+                            resetSnapshot();
+                            return;
+                        }
+                    }
+                    auto& rows = parent.isEmpty() ? state->symbols : state->symbols.first().children;
+                    if (start < 0 || start > rows.size() || remove < 0 || remove > rows.size() - start) {
+                        resetSnapshot();
+                        return;
+                    }
+                    if (remove) rows.remove(start, remove);
+                    if (!decodedSymbols.isEmpty()) {
+                        rows.insert(start, decodedSymbols.size(), CodeSymbol{});
+                        for (qsizetype i = 0; i < decodedSymbols.size(); ++i)
+                            rows[start + i] = std::move(decodedSymbols[i]);
+                    }
+                    const int shift = update.value(QStringLiteral("suffixLineShift")).toInt();
+                    if (shift != 0) {
+                        for (qsizetype i = start + decodedSymbols.size(); i < rows.size(); ++i)
+                            shiftSymbolLines(rows[i], shift);
+                    }
+                    if (!parent.isEmpty()) {
+                        parent.first().children = std::move(rows);
+                        state->symbols = std::move(parent);
+                    }
+                }
+            }
+            state->symbolVersion = version;
+        }
+        const auto symbols = state->symbols;
+        emit documentSymbolsReady(pending.editor.data(), symbols, pending.version);
         return;
     }
     if (pendingProgramDiffs_.remove(id)) {
@@ -1140,7 +1278,7 @@ void LanguageServerClient::handleMessage(const QJsonObject& message) {
     if (pending.editor.isNull()) return;
     const auto state = documents_.constFind(pending.editor.data());
     if (state == documents_.constEnd() || state->version != pending.version
-            || pending.editor->textCursor().position() != pending.cursorPosition) return;
+            || pending.editor->cursorOffset() != pending.cursorPosition) return;
     if (message.contains(QStringLiteral("error"))) {
         pending.editor->showCompletionStatus(QStringLiteral("SQL 补全暂不可用，请使用补全快捷键重试。"));
         return;
@@ -1179,7 +1317,7 @@ void LanguageServerClient::handleMessage(const QJsonObject& message) {
     if (items.isEmpty() && result.toObject().value(QStringLiteral("isIncomplete")).toBool()) {
         pending.editor->showCompletionStatus(QStringLiteral("正在加载字段信息…"));
     } else if (items.isEmpty() && pending.cursorPosition > 0
-            && pending.editor->document()->characterAt(pending.cursorPosition - 1) == QLatin1Char('.')) {
+            && pending.editor->textRange(pending.cursorPosition - 1, pending.cursorPosition) == QStringLiteral(".")) {
         pending.editor->showCompletionStatus(QStringLiteral("未找到确定的字段，请检查当前语句的别名与查询范围。"));
     }
 }
@@ -1211,6 +1349,15 @@ void LanguageServerClient::sendMetadataBatches(const QString& method, QJsonObjec
 }
 
 qint64 LanguageServerClient::sendRequest(const QString& method, QJsonObject params) {
+    if (method.startsWith(QStringLiteral("textDocument/"))) {
+        const QString uri = params.value(QStringLiteral("textDocument")).toObject()
+            .value(QStringLiteral("uri")).toString();
+        for (auto& state : documents_) {
+            if (state.uri != uri) continue;
+            flushDocumentChanges(state);
+            break;
+        }
+    }
     const qint64 id = nextRequestId_++;
     sendMessage(QJsonObject{
         {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
@@ -1275,36 +1422,111 @@ void LanguageServerClient::stopProcess() {
     }
 }
 
-void LanguageServerClient::DocumentState::resetText(QString value) {
-    text = std::move(value);
-    newlines.clear();
-    for (int i = 0; i < text.size(); ++i)
-        if (text[i] == QLatin1Char('\n')) newlines.append(i);
+namespace {
+constexpr int NewlinesPerBlock = 256;
+}
+
+void LanguageServerClient::DocumentState::resetText(const QString& text) {
+    textLength = 0;
+    lineBlocks.clear();
+    applyEdit(0, 0, text);
+}
+
+qsizetype LanguageServerClient::DocumentState::lineBlockAt(int offset) const {
+    if (lineBlocks.isEmpty()) return 0;
+    const auto next = std::lower_bound(lineBlocks.cbegin(), lineBlocks.cend(), offset,
+        [](const LineBlock& block, int position) { return block.lastOffset() < position; });
+    return next - lineBlocks.cbegin();
 }
 
 QJsonObject LanguageServerClient::DocumentState::positionAt(int offset) const {
-    offset = qBound(0, offset, text.size());
-    const auto next = std::lower_bound(newlines.cbegin(), newlines.cend(), offset);
-    const int line = static_cast<int>(next - newlines.cbegin());
+    offset = qBound(0, offset, textLength);
+    const auto index = lineBlockAt(offset);
+    int line = 0;
+    int previousNewline = -1;
+    if (index > 0) {
+        const auto& previous = lineBlocks[index - 1];
+        line = previous.firstLine + static_cast<int>(previous.offsets.size());
+        previousNewline = previous.lastOffset();
+    }
+    if (index < lineBlocks.size()) {
+        const auto& block = lineBlocks[index];
+        const auto next = std::lower_bound(block.offsets.cbegin(), block.offsets.cend(), offset - block.shift);
+        line += static_cast<int>(next - block.offsets.cbegin());
+        if (next != block.offsets.cbegin()) previousNewline = *(next - 1) + block.shift;
+    }
     return {{QStringLiteral("line"), line},
-            {QStringLiteral("character"), offset - (line ? newlines[line - 1] + 1 : 0)}};
+            {QStringLiteral("character"), offset - previousNewline - 1}};
 }
 
-void LanguageServerClient::DocumentState::replaceText(int start, int end, const QString& inserted) {
-    auto first = std::lower_bound(newlines.begin(), newlines.end(), start);
-    auto last = std::lower_bound(first, newlines.end(), end);
-    const int slot = static_cast<int>(first - newlines.begin());
-    newlines.erase(first, last);
-    const int delta = inserted.size() - (end - start);
-    if (delta) for (auto i = slot; i < newlines.size(); ++i) newlines[i] += delta;
-    const auto count = inserted.count(QLatin1Char('\n'));
-    if (count) {
-        newlines.insert(slot, count, 0);
-        int i = slot;
-        for (int j = 0; j < inserted.size(); ++j)
-            if (inserted[j] == QLatin1Char('\n')) newlines[i++] = start + j;
+void LanguageServerClient::DocumentState::applyEdit(int start, int end, const QString& inserted) {
+    const int delta = static_cast<int>(inserted.size()) - (end - start);
+    const bool hasBlocks = !lineBlocks.isEmpty();
+    const auto boundary = lineBlockAt(start);
+    if (!inserted.contains(QLatin1Char('\n'))) {
+        if (boundary == lineBlocks.size()) {
+            textLength += delta;
+            return;
+        }
+        auto& block = lineBlocks[boundary];
+        auto firstAffected = std::lower_bound(block.offsets.begin(), block.offsets.end(), start - block.shift);
+        if (firstAffected != block.offsets.end() && *firstAffected + block.shift >= end) {
+            if (delta && firstAffected == block.offsets.begin()) block.shift += delta;
+            else if (delta) for (; firstAffected != block.offsets.end(); ++firstAffected) *firstAffected += delta;
+            if (delta) for (qsizetype i = boundary + 1; i < lineBlocks.size(); ++i) lineBlocks[i].shift += delta;
+            textLength += delta;
+            return;
+        }
     }
-    text.replace(start, end - start, inserted);
+    const qsizetype first = hasBlocks ? qMin(boundary, lineBlocks.size() - 1) : 0;
+    const qsizetype last = hasBlocks ? qMin(lineBlockAt(end), lineBlocks.size() - 1) : 0;
+    int line = hasBlocks ? lineBlocks[first].firstLine : 0;
+    QVector<LineBlock> replacement;
+    const auto appendNewline = [&](int offset) {
+        if (replacement.isEmpty() || replacement.constLast().offsets.size() == NewlinesPerBlock)
+            replacement.append(LineBlock{0, line, {}});
+        replacement.last().offsets.append(offset);
+        ++line;
+    };
+
+    // Rebuild just the boundary blocks and the new text. Later blocks shift once
+    // each without touching the individual newline offsets or copying document text.
+    if (hasBlocks) {
+        const auto& block = lineBlocks[first];
+        for (int offset : block.offsets) {
+            const int position = offset + block.shift;
+            if (position >= start) break;
+            appendNewline(position);
+        }
+    }
+    for (int i = 0; i < inserted.size(); ++i) {
+        if (inserted[i] == QLatin1Char('\n')) appendNewline(start + i);
+    }
+    if (hasBlocks) {
+        const auto& block = lineBlocks[last];
+        for (int offset : block.offsets) {
+            const int position = offset + block.shift;
+            if (position >= end) appendNewline(position + delta);
+        }
+    }
+
+    const qsizetype removedBlocks = hasBlocks ? last - first + 1 : 0;
+    const int oldEndLine = hasBlocks
+        ? lineBlocks[last].firstLine + static_cast<int>(lineBlocks[last].offsets.size()) : 0;
+    if (removedBlocks != replacement.size()) {
+        if (removedBlocks > 0) lineBlocks.remove(first, removedBlocks);
+        if (!replacement.isEmpty()) lineBlocks.insert(first, replacement.size(), LineBlock{});
+    }
+    for (qsizetype i = 0; i < replacement.size(); ++i)
+        lineBlocks[first + i] = std::move(replacement[i]);
+    const int lineDelta = line - oldEndLine;
+    if (delta || lineDelta) {
+        for (qsizetype i = first + replacement.size(); i < lineBlocks.size(); ++i) {
+            lineBlocks[i].shift += delta;
+            lineBlocks[i].firstLine += lineDelta;
+        }
+    }
+    textLength += delta;
 }
 
 QString LanguageServerClient::metadataKey(const ObjectKey& key) {

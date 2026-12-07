@@ -34,7 +34,8 @@ protected:
 
     bool event(QEvent* event) override {
         if (event->type() == QEvent::ToolTip) {
-            QToolTip::showText(static_cast<QHelpEvent*>(event)->globalPos(), text(), this);
+            QToolTip::showText(static_cast<QHelpEvent*>(event)->globalPos(),
+                toolTip().isEmpty() ? text() : toolTip(), this);
             return true;
         }
         return QLabel::event(event);

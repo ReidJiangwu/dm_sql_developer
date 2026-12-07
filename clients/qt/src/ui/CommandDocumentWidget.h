@@ -41,6 +41,7 @@ class QTextDocument;
 class CommandDocumentWidget final : public QWidget {
     Q_OBJECT
     friend class CommandDocumentWidgetTestAccess;
+    friend class UiAppearanceCatalogAccess;
 
 public:
     explicit CommandDocumentWidget(int documentNumber, QWidget* parent = nullptr);

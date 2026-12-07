@@ -20,15 +20,18 @@ bool containsPrompt(const QByteArray& output, const QByteArray& prompt) {
     return output.right(256).trimmed().toLower().endsWith(prompt.toLower());
 }
 
+void normalizeLineEndings(QByteArray& text) {
+    text.replace("\r\n", "\n");
+    text.replace('\r', '\n');
+}
+
 }  // namespace
 
 DmdbgProcessAdapter::DmdbgProcessAdapter(QObject* parent)
     : QObject(parent), process_(new QProcess(this)), timeout_(new QTimer(this)) {
     process_->setProcessChannelMode(QProcess::MergedChannels);
     timeout_->setSingleShot(true);
-    connect(timeout_, &QTimer::timeout, this, [this]() {
-        fail(QStringLiteral("%1超时。").arg(timeoutOperation_));
-    });
+    connect(timeout_, &QTimer::timeout, this, &DmdbgProcessAdapter::handleTimeout);
     connect(process_, &QProcess::readyRead, this, &DmdbgProcessAdapter::consumeOutput);
     connect(process_, &QProcess::errorOccurred, this,
         [this](QProcess::ProcessError error) {
@@ -208,6 +211,12 @@ void DmdbgProcessAdapter::requestStack() {
 }
 
 void DmdbgProcessAdapter::requestBreakpoints() {
+    if (isReady() && !verifiedBreakpointList_.isEmpty()) {
+        const QString response = std::exchange(verifiedBreakpointList_, {});
+        activeBreakpoints_ = deferredBreakpoints_ || !DmdbgProtocol::parseBreakpoints(response).isEmpty();
+        emit commandCompleted(QStringLiteral("INFO B"), response);
+        return;
+    }
     sendCommand(QStringLiteral("INFO B"), DmdbgProtocol::breakpointsCommand());
 }
 
@@ -239,12 +248,11 @@ void DmdbgProcessAdapter::stop() {
     const DmdbgProcessState previousState = state_;
     state_ = DmdbgProcessState::Stopping;
     emit stateChanged(state_, QStringLiteral("正在停止 dmdbg。"));
-    clearResponse();
     if (previousState == DmdbgProcessState::WaitingResponse) {
         if (executionCommandPending()) {
             stopStep_ = StopStep::Interrupting;
             process_->write(QByteArray(1, '\x03'));
-            process_->write("\n");
+            if (!terminalTransport_) process_->write("\n"); // Line-based offline fixture input.
             armTimeout(5'000, QStringLiteral(
                 "以 CTRL+C 中断 dmdbg；超时后目标执行状态需要复核"));
         } else {
@@ -285,66 +293,116 @@ void DmdbgProcessAdapter::consumeOutput() {
         advanceLogin();
         return;
     }
-    if ((state_ == DmdbgProcessState::Probing
-            || state_ == DmdbgProcessState::WaitingResponse)
-            && DmdbgProtocol::isPrompt(buffer_)) {
-        timeout_->stop();
-        const QByteArray response = std::exchange(buffer_, {});
-        responseBytes_ = 0;
-        if (DmdbgProtocol::isRejectedResponse(response)) {
-            const QString command = std::exchange(pendingCommand_, {});
-            if (state_ == DmdbgProcessState::Probing) {
-                fail(QStringLiteral("dmdbg 拒绝能力探测 HELP。"));
-                return;
-            }
-            state_ = DmdbgProcessState::Ready;
-            runtimeState_ = previousRuntimeState_;
-            emit stateChanged(state_, QStringLiteral("dmdbg 命令被拒绝。"));
-            emit runtimeStateChanged(runtimeState_);
-            emit commandFailed(command, QStringLiteral("dmdbg 拒绝命令 %1：%2")
-                .arg(command, reid::data::decodeDatabaseText(response).trimmed()));
-            return;
+    if (state_ != DmdbgProcessState::Probing && state_ != DmdbgProcessState::WaitingResponse) return;
+    qsizetype listStart = -1;
+    if (!hasPendingResponsePrompt(listStart)) return;
+    completeResponse(listStart);
+}
+
+bool DmdbgProcessAdapter::hasPendingResponsePrompt(qsizetype& listStart) {
+    listStart = -1;
+    if (breakpointProbeOffset_ < 0) {
+        if (executionCommandPending() && buffer_.trimmed() == "DBG>") {
+            // A late prompt or redraw does not confirm execution or interruption.
+            buffer_.clear();
+            return false;
         }
+        return DmdbgProtocol::hasCommandPrompt(pendingCommand_, buffer_);
+    }
+    listStart = DmdbgProtocol::breakpointListHeader(buffer_, breakpointProbeOffset_);
+    // The original B prompt may arrive late after the INFO B request. Only
+    // a fresh list and its own closing prompt can complete the recovery.
+    return listStart >= 0 && DmdbgProtocol::hasCommandPrompt(
+        QStringLiteral("INFO B"), buffer_.sliced(listStart));
+}
+
+void DmdbgProcessAdapter::completeResponse(qsizetype listStart) {
+    timeout_->stop();
+    QByteArray response = std::exchange(buffer_, {});
+    QByteArray listResponse;
+    if (listStart >= 0) {
+        listResponse = response.sliced(listStart);
+        response.truncate(listStart);
+        normalizeLineEndings(listResponse);
+    }
+    breakpointProbeOffset_ = -1;
+    normalizeLineEndings(response);
+    responseBytes_ = 0;
+    const bool breakpointCommand = pendingCommand_ == QStringLiteral("B") || pendingCommand_ == QStringLiteral("D");
+    const bool targetCommand = pendingCommand_ == QStringLiteral("SQL") || breakpointCommand
+        || pendingCommand_ == QStringLiteral("INFO B");
+    const bool missingTarget = targetCommand && DmdbgProtocol::requiresDebugStatement(response);
+    const bool rejectedSql = pendingCommand_ == QStringLiteral("SQL") && DmdbgProtocol::hasSqlDiagnostic(response);
+    const bool execution = executionCommandPending();
+    const auto executionState = execution ? DmdbgProtocol::executionState(response) : DmdbgRuntimeState::Unknown;
+    const bool rejected = execution
+        ? executionState == DmdbgRuntimeState::Unknown && DmdbgProtocol::hasExecutionRejection(response)
+        : DmdbgProtocol::isRejectedResponse(response, breakpointCommand);
+    if (missingTarget || rejectedSql || rejected) {
         const QString command = std::exchange(pendingCommand_, {});
         if (state_ == DmdbgProcessState::Probing) {
-            const DebuggerCapabilities values = DmdbgProtocol::capabilities(response);
-            state_ = DmdbgProcessState::Ready;
-            runtimeState_ = DmdbgRuntimeState::Initial;
-            emit stateChanged(state_, values.limitation.isEmpty()
-                ? QStringLiteral("dmdbg 已就绪。") : values.limitation);
-            emit runtimeStateChanged(runtimeState_);
-            emit ready(values);
-        } else {
-            if (command == QStringLiteral("SQL")) {
-                runtimeState_ = DmdbgRuntimeState::Waiting;
-                activeBreakpoints_ = false;
-                deferredBreakpoints_ = false;
-            } else if (command == QStringLiteral("B")) {
-                activeBreakpoints_ = true;
-                deferredBreakpoints_ = deferredBreakpoints_ || DmdbgProtocol::isDeferredBreakpoint(
-                    reid::data::decodeDatabaseText(response));
-            } else if (command == QStringLiteral("INFO B")) {
-                activeBreakpoints_ = deferredBreakpoints_ || !DmdbgProtocol::parseBreakpoints(
-                    reid::data::decodeDatabaseText(response)).isEmpty();
-            } else if (command == QStringLiteral("RUN")
-                    || command == QStringLiteral("CONTINUE")
-                    || command == QStringLiteral("NEXT")
-                    || command == QStringLiteral("S")
-                    || command == QStringLiteral("FINISH")) {
-                runtimeState_ = DmdbgProtocol::executionState(response);
-            }
-            state_ = DmdbgProcessState::Ready;
-            emit stateChanged(state_, runtimeState_ == DmdbgRuntimeState::Unknown
-                ? QStringLiteral("dmdbg 响应无法识别，目标执行状态需要复核。")
-                : QStringLiteral("dmdbg 已就绪。"));
-            emit runtimeStateChanged(runtimeState_);
-            emit commandCompleted(command, reid::data::decodeDatabaseText(response));
+            fail(QStringLiteral("dmdbg 拒绝能力探测 HELP。"));
+            return;
         }
+        state_ = DmdbgProcessState::Ready;
+        if (missingTarget) {
+            activeBreakpoints_ = false;
+            deferredBreakpoints_ = false;
+        }
+        runtimeState_ = previousRuntimeState_;
+        if (missingTarget) runtimeState_ = DmdbgRuntimeState::Initial;
+        // The rejection can mean the debugger and UI disagree on target state.
+        if (execution) runtimeState_ = DmdbgRuntimeState::Unknown;
+        emit stateChanged(state_, QStringLiteral("dmdbg 命令被拒绝。"));
+        emit runtimeStateChanged(runtimeState_);
+        emit commandFailed(command, QStringLiteral("dmdbg 拒绝命令 %1：%2")
+            .arg(command, reid::data::decodeDatabaseText(response).trimmed()));
+        return;
+    }
+    const QString command = std::exchange(pendingCommand_, {});
+    if (state_ == DmdbgProcessState::Probing) {
+        const DebuggerCapabilities values = DmdbgProtocol::capabilities(response);
+        state_ = DmdbgProcessState::Ready;
+        runtimeState_ = DmdbgRuntimeState::Initial;
+        emit stateChanged(state_, values.limitation.isEmpty()
+            ? QStringLiteral("dmdbg 已就绪。") : values.limitation);
+        emit runtimeStateChanged(runtimeState_);
+        emit ready(values);
+    } else {
+        if (command == QStringLiteral("SQL")) {
+            runtimeState_ = DmdbgRuntimeState::Waiting;
+            activeBreakpoints_ = false;
+            deferredBreakpoints_ = false;
+        } else if (command == QStringLiteral("B")) {
+            activeBreakpoints_ = true;
+            deferredBreakpoints_ = deferredBreakpoints_ || DmdbgProtocol::isDeferredBreakpoint(
+                reid::data::decodeDatabaseText(response));
+            verifiedBreakpointList_ = reid::data::decodeDatabaseText(listResponse);
+        } else if (command == QStringLiteral("INFO B")) {
+            activeBreakpoints_ = deferredBreakpoints_ || !DmdbgProtocol::parseBreakpoints(
+                reid::data::decodeDatabaseText(response)).isEmpty();
+        } else if (execution) {
+            runtimeState_ = executionState;
+        }
+        state_ = DmdbgProcessState::Ready;
+        emit stateChanged(state_, runtimeState_ == DmdbgRuntimeState::Unknown
+            ? QStringLiteral("dmdbg 响应无法识别，目标执行状态需要复核。")
+            : QStringLiteral("dmdbg 已就绪。"));
+        emit runtimeStateChanged(runtimeState_);
+        emit commandCompleted(command, reid::data::decodeDatabaseText(response));
     }
 }
 
 void DmdbgProcessAdapter::consumeStopOutput() {
-    if (!DmdbgProtocol::isPrompt(buffer_)) return;
+    const bool waitingForPending = stopStep_ == StopStep::WaitingForCommand
+        || stopStep_ == StopStep::Interrupting;
+    qsizetype listStart = -1;
+    if (waitingForPending) {
+        if (!hasPendingResponsePrompt(listStart)) return;
+    } else if (!DmdbgProtocol::hasCommandPrompt(
+            stopStep_ == StopStep::Killing ? QStringLiteral("KILL") : QStringLiteral("QUIT"), buffer_)) {
+        return;
+    }
     const QByteArray response = std::exchange(buffer_, {});
     responseBytes_ = 0;
     if (stopStep_ == StopStep::Killing
@@ -352,8 +410,7 @@ void DmdbgProcessAdapter::consumeStopOutput() {
         fail(QStringLiteral("dmdbg 拒绝 KILL；已强制关闭后端，目标执行状态需要复核。"));
         return;
     }
-    if (stopStep_ == StopStep::WaitingForCommand
-            || stopStep_ == StopStep::Interrupting) {
+    if (waitingForPending) {
         beginKill();
     } else if (stopStep_ == StopStep::Killing) {
         beginQuit();
@@ -390,6 +447,12 @@ bool DmdbgProcessAdapter::executionCommandPending() const {
         || pendingCommand_ == QStringLiteral("NEXT")
         || pendingCommand_ == QStringLiteral("S")
         || pendingCommand_ == QStringLiteral("FINISH");
+}
+
+bool DmdbgProcessAdapter::pausedCommandPending() const {
+    return previousRuntimeState_ == DmdbgRuntimeState::Debugging
+        && (pendingCommand_ == QStringLiteral("BT") || pendingCommand_ == QStringLiteral("P")
+            || pendingCommand_ == QStringLiteral("D") || pendingCommand_ == QStringLiteral("INFO B"));
 }
 
 void DmdbgProcessAdapter::advanceLogin() {
@@ -463,25 +526,71 @@ void DmdbgProcessAdapter::sendCommand(QString name, QByteArray command) {
         return;
     }
     clearResponse();
+    breakpointWaitNotified_ = false;
     previousRuntimeState_ = runtimeState_;
     pendingCommand_ = std::move(name);
-    if (executionCommandPending()) {
-        runtimeState_ = DmdbgRuntimeState::Running;
-        emit runtimeStateChanged(runtimeState_);
-    }
+    const bool execution = executionCommandPending();
+    if (execution) runtimeState_ = DmdbgRuntimeState::Running;
     state_ = DmdbgProcessState::WaitingResponse;
-    emit stateChanged(state_, QStringLiteral("dmdbg 正在执行 %1。").arg(pendingCommand_));
-    // Executing user SQL has no ordinary communication deadline. stop() still
-    // applies bounded interrupt/KILL/QUIT deadlines.
-    if (!executionCommandPending()) {
-        armTimeout(10'000, QStringLiteral("执行 dmdbg 命令 %1").arg(pendingCommand_));
-    }
+    commandElapsed_.start();
+    armTimeout(10'000, QStringLiteral("执行 dmdbg 命令 %1").arg(pendingCommand_));
     sendLine(command);
+    if (state_ != DmdbgProcessState::WaitingResponse) return;
+    emit stateChanged(state_, QStringLiteral("dmdbg 正在执行 %1。").arg(pendingCommand_));
+    if (execution && state_ == DmdbgProcessState::WaitingResponse) emit runtimeStateChanged(runtimeState_);
 }
 
 void DmdbgProcessAdapter::armTimeout(int timeoutMs, const QString& operation) {
     timeoutOperation_ = operation;
     timeout_->start(timeoutMs);
+}
+
+void DmdbgProcessAdapter::handleTimeout() {
+    if (state_ == DmdbgProcessState::WaitingResponse && (executionCommandPending() || pausedCommandPending())) {
+        // An absent prompt is not proof that SQL stopped or the debugger died.
+        // Keep the command pending so a late reply or an explicit stop is safe.
+        timeout_->stop();
+        const QString detail = QStringLiteral("仍在等待 dmdbg %1 回执，已等待 %2 秒，已接收 %3 字节。可结束调试。")
+            .arg(pendingCommand_)
+            .arg(commandElapsed_.isValid() ? commandElapsed_.elapsed() / 1000.0 : 0.0, 0, 'f', 1)
+            .arg(responseBytes_);
+        emit stateChanged(state_, detail);
+        if (state_ == DmdbgProcessState::WaitingResponse) emit executionWaitNotice(detail);
+        return;
+    }
+    if (state_ != DmdbgProcessState::WaitingResponse || pendingCommand_ != QStringLiteral("B")) {
+        fail(QStringLiteral("%1超时。").arg(timeoutOperation_));
+        return;
+    }
+    if (breakpointWaitNotified_) {
+        const QString token = buffer_.contains("DBG>") ? QStringLiteral("有") : QStringLiteral("无");
+        const QString probe = breakpointProbeOffset_ < 0 ? QStringLiteral("未发出 INFO B")
+            : DmdbgProtocol::breakpointListHeader(buffer_, breakpointProbeOffset_) < 0
+                ? QStringLiteral("未识别到 INFO B 列表") : QStringLiteral("已收到 INFO B 列表");
+        fail(QStringLiteral("设置断点超时，dmdbg 未返回可确认的命令提示符，本次目标程序未启动。"
+                            "%1，接收 %2 字节，缓冲区内 %3 DBG> 字样。")
+            .arg(probe).arg(responseBytes_).arg(token));
+        return;
+    }
+    breakpointWaitNotified_ = true;
+    const bool beforeRun = previousRuntimeState_ == DmdbgRuntimeState::Waiting
+        || previousRuntimeState_ == DmdbgRuntimeState::Finished;
+    const bool probe = beforeRun && !buffer_.trimmed().isEmpty() && process_->state() == QProcess::Running;
+    const QString detail = probe
+        ? QStringLiteral("已收到断点响应，但缺少独立提示符。正在用 INFO B 只读核对断点，可结束调试。")
+        : buffer_.trimmed().isEmpty()
+            ? QStringLiteral("dmdbg 尚未返回断点响应。正在等待，可结束调试。")
+            : QStringLiteral("已收到断点响应数据，正在等待 dmdbg 提示符。可结束调试。");
+    emit stateChanged(state_, detail);
+    emit breakpointWaitNotice(detail);
+    // Bound setup without force-ending a target that was already paused.
+    if (state_ == DmdbgProcessState::WaitingResponse && pendingCommand_ == QStringLiteral("B") && beforeRun) {
+        timeout_->start(20'000);
+        if (probe) {
+            breakpointProbeOffset_ = buffer_.size();
+            sendLine(DmdbgProtocol::breakpointsCommand());
+        }
+    }
 }
 
 void DmdbgProcessAdapter::fail(const QString& detail) {
@@ -507,4 +616,6 @@ void DmdbgProcessAdapter::clearPassword() {
 void DmdbgProcessAdapter::clearResponse() {
     buffer_.clear();
     responseBytes_ = 0;
+    breakpointProbeOffset_ = -1;
+    verifiedBreakpointList_.clear();
 }

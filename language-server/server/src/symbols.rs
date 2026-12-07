@@ -28,6 +28,82 @@ pub struct DocumentSymbol {
     pub children: Vec<DocumentSymbol>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutlineMember {
+    symbol_id: String,
+    name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    detail: String,
+    kind: u8,
+    member_kind: String,
+    source_unit: String,
+    role: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    signature: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    display_signature: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    visibility: String,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OutlineSymbol {
+    #[serde(flatten)]
+    member: OutlineMember,
+    line: u32,
+    column: u32,
+    source_order: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<Self>,
+}
+
+impl From<DocumentSymbol> for OutlineSymbol {
+    fn from(symbol: DocumentSymbol) -> Self {
+        Self {
+            member: OutlineMember {
+                symbol_id: symbol.symbol_id,
+                name: symbol.name,
+                detail: symbol.detail,
+                kind: symbol.kind,
+                member_kind: symbol.member_kind,
+                source_unit: symbol.source_unit,
+                role: symbol.role,
+                signature: symbol.signature,
+                display_signature: symbol.display_signature,
+                visibility: symbol.visibility,
+            },
+            line: symbol.selection_range.start.line,
+            column: symbol.selection_range.start.character,
+            source_order: symbol.source_order,
+            children: symbol.children.into_iter().map(Self::from).collect(),
+        }
+    }
+}
+
+impl OutlineSymbol {
+    fn without_children(&self) -> Self {
+        Self {
+            member: self.member.clone(),
+            line: self.line,
+            column: self.column,
+            source_order: self.source_order,
+            children: Vec::new(),
+        }
+    }
+
+    fn matches_shifted(&self, other: &Self, lines: i64) -> bool {
+        i64::from(self.line) + lines == i64::from(other.line)
+            && i64::from(self.source_order) + lines == i64::from(other.source_order)
+            && self.column == other.column
+            && self.member == other.member
+            && self.children.len() == other.children.len()
+            && self.children.iter().zip(&other.children)
+                .all(|(old, new)| old.matches_shifted(new, lines))
+    }
+}
+
 pub fn document_symbols(document: &Document) -> Vec<DocumentSymbol> {
     let Some(tree) = &document.tree else {
         return Vec::new();
@@ -36,6 +112,65 @@ pub fn document_symbols(document: &Document) -> Vec<DocumentSymbol> {
     let mut symbols = symbols_below(document, &source, tree.root_node());
     merge_fallback_package_routines(document, &source, &mut symbols);
     symbols
+}
+
+/// Use the acknowledged snapshot only. A dropped reply or a server restart
+/// falls back to a complete snapshot instead of applying a patch to stale rows.
+pub fn symbol_update(document: &Document, known: Option<i64>) -> serde_json::Value {
+    let mut snapshot = document.symbol_snapshot.borrow_mut();
+    if let Some((version, members)) = snapshot.as_ref().filter(|(v, _)| *v == document.version) {
+        return if Some(*version) == known {
+            serde_json::json!({"version": version, "baseVersion": version, "unchanged": true})
+        } else {
+            serde_json::json!({"version": version, "items": members})
+        };
+    }
+    let current: Vec<_> = document_symbols(document).into_iter().map(OutlineSymbol::from).collect();
+    let result = if let Some((version, previous)) = snapshot.as_ref().filter(|(v, _)| Some(*v) == known) {
+        if previous == &current {
+            serde_json::json!({"version": document.version, "baseVersion": version,
+                "unchanged": true})
+        } else {
+            let (before, after, parent) = match (previous.as_slice(), current.as_slice()) {
+                ([old], [new])
+                    if old.member.member_kind == "PACKAGE"
+                        && old.member.symbol_id == new.member.symbol_id => (
+                    old.children.as_slice(),
+                    new.children.as_slice(),
+                    Some(new.without_children()),
+                ),
+                _ => (previous.as_slice(), current.as_slice(), None),
+            };
+            let (start, remove, items, shift) = symbol_splice(before, after);
+            let mut update = serde_json::json!({"version": document.version, "baseVersion": version,
+                "start": start, "remove": remove, "items": items, "suffixLineShift": shift});
+            if let Some(parent) = parent {
+                update["parent"] = serde_json::json!(parent);
+            }
+            update
+        }
+    } else {
+        serde_json::json!({"version": document.version, "items": current})
+    };
+    *snapshot = Some((document.version, current));
+    result
+}
+
+fn symbol_splice<'a>(
+    before: &[OutlineSymbol],
+    after: &'a [OutlineSymbol],
+) -> (usize, usize, &'a [OutlineSymbol], i64) {
+    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let shift = before.last().zip(after.last())
+        .map_or(0, |(old, new)| i64::from(new.line) - i64::from(old.line));
+    let suffix = before[prefix..].iter().rev().zip(after[prefix..].iter().rev())
+        .take_while(|(a, b)| a.matches_shifted(b, shift)).count();
+    (
+        prefix,
+        before.len() - prefix - suffix,
+        &after[prefix..after.len() - suffix],
+        if suffix == 0 { 0 } else { shift },
+    )
 }
 
 fn merge_fallback_package_routines(
@@ -56,8 +191,15 @@ fn merge_fallback_package_routines(
     };
     let mut ids: std::collections::HashSet<_> =
         package.children.iter().map(|symbol| symbol.symbol_id.clone()).collect();
+    let parsed_names: std::collections::HashSet<_> = package.children.iter()
+        .filter(|symbol| matches!(symbol.member_kind.as_str(), "FUNCTION" | "PROCEDURE"))
+        .map(|symbol| (symbol.selection_range.start.line, symbol.selection_range.start.character))
+        .collect();
     for routine in routines {
-        if ids.insert(routine.symbol_id.clone()) {
+        let start = routine.selection_range.start;
+        if !parsed_names.contains(&(start.line, start.character))
+            && ids.insert(routine.symbol_id.clone())
+        {
             package.children.push(routine);
         }
     }
@@ -144,6 +286,7 @@ fn fallback_routine(
     let name = tokens
         .get(keyword_index + 1)
         .filter(|token| token.kind == TokenKind::Word)?;
+    let source_name = source.get(name.start..name.end)?;
     let (header_end, definition) = routine_header_end(tokens, keyword_index + 2)?;
     let next = if definition {
         routine_definition_end(tokens, header_end + 1)?
@@ -179,13 +322,13 @@ fn fallback_routine(
         role,
         member_kind,
         package_name.to_ascii_uppercase(),
-        name.text.to_ascii_uppercase(),
+        source_name.to_ascii_uppercase(),
         signature
     );
     Some((
         DocumentSymbol {
             symbol_id,
-            name: name.text.clone(),
+            name: source_name.to_owned(),
             detail: display_signature.clone(),
             kind: if member_kind == "PROCEDURE" { 6 } else { 12 },
             member_kind: member_kind.to_owned(),
@@ -705,6 +848,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn symbol_updates_reuse_unchanged_snapshots_and_patch_package_children() {
+        use crate::document::ContentChange;
+
+        let source = "CREATE OR REPLACE PACKAGE demo AS\nPROCEDURE p;\nPROCEDURE q;\nEND demo;";
+        let mut document = Document::open(1, source.to_owned(), None).expect("document");
+        let full = super::symbol_update(&document, None);
+        assert_eq!(full["items"][0]["children"].as_array().unwrap().len(), 2);
+
+        document.apply_changes(2, vec![ContentChange { range: None, text: source.to_owned() }])
+            .expect("same source");
+        let unchanged = super::symbol_update(&document, Some(1));
+        assert_eq!(unchanged["unchanged"], true);
+        assert!(unchanged.get("items").is_none());
+
+        document.apply_changes(3, vec![ContentChange {
+            range: None, text: source.replace("PROCEDURE q;", "PROCEDURE r;"),
+        }]).expect("change one routine");
+        let patch = super::symbol_update(&document, Some(2));
+        assert_eq!(patch["baseVersion"], 2);
+        assert_eq!(patch["start"], 1);
+        assert_eq!(patch["remove"], 1);
+        assert_eq!(patch["items"][0]["name"], "r");
+        assert!(patch["parent"].get("children").is_none());
+        assert_eq!(patch["items"].as_array().unwrap().len(), 1);
+
+        document.apply_changes(4, vec![ContentChange {
+            range: None, text: source.replace("PROCEDURE q;", "\nPROCEDURE r;"),
+        }]).expect("move one routine down");
+        let shift = super::symbol_update(&document, Some(3));
+        assert_eq!(shift["baseVersion"], 3);
+        assert_eq!(shift["start"], 1);
+        assert_eq!(shift["remove"], 0);
+        assert_eq!(shift["items"].as_array().unwrap().len(), 0);
+        assert_eq!(shift["suffixLineShift"], 1);
+
+        let recovered = super::symbol_update(&document, Some(3));
+        assert!(recovered.get("baseVersion").is_none());
+        assert_eq!(recovered["items"][0]["children"][1]["line"], 3);
+        assert_eq!(recovered["items"][0]["children"][1]["name"], "r");
+    }
+
+    #[test]
     fn package_comments_literals_and_initializer_preserve_member_kinds() {
         let source = r#"
 CREATE OR REPLACE PACKAGE /* header */ BODY demo_pkg AS
@@ -741,6 +926,20 @@ END demo_pkg;
         let routine = package.children.iter().find(|member| member.name == "run_").expect("run_");
         assert_eq!(routine.signature, "IN:NUMBER");
         assert_eq!(package.range.end.line, source.lines().count() as u32 - 1);
+    }
+
+    #[test]
+    fn quoted_routine_appears_once_per_declaration() {
+        let source = r#"CREATE PACKAGE demo AS
+            FUNCTION "Get"(id_ IN NUMBER) RETURN NUMBER;
+            FUNCTION "Get"(id_ IN VARCHAR2) RETURN NUMBER;
+            FUNCTION Get RETURN NUMBER;
+        END demo;"#;
+        let document = Document::open(1, source.to_owned(), None).expect("document");
+        let symbols = document_symbols(&document);
+        let members = &symbols[0].children;
+        assert_eq!(members.iter().filter(|s| s.name == "\"Get\"").count(), 2);
+        assert_eq!(members.iter().filter(|s| s.name == "Get").count(), 1);
     }
 
     #[test]

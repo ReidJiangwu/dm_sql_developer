@@ -707,7 +707,7 @@ QString QueryResultModel::formatDisplayValue(DisplayPreset preset,
     return rawValue;
 }
 
-int QueryResultModel::addRow() {
+int QueryResultModel::addRow(int importFileLine) {
     if (!editContext_.editable || columns_.isEmpty()) return -1;
     const int row = rows_.size();
     beginInsertRows({}, row, row);
@@ -717,7 +717,7 @@ int QueryResultModel::addRow() {
     originalTypedRows_.push_back(QVector<QVariant>(columns_.size()));
     nullCells_.push_back(QVector<bool>(columns_.size(), false));
     originalNullCells_.push_back(QVector<bool>(columns_.size(), false));
-    newRows_.insert(row);
+    newRows_.insert(row, importFileLine);
     endInsertRows();
     updateCacheState();
     emit editsChanged(true);
@@ -742,8 +742,9 @@ void QueryResultModel::deleteRows(QList<int> rows) {
         nullCells_.removeAt(row);
         originalNullCells_.removeAt(row);
         newRows_.remove(row);
-        QSet<int> shiftedNew;
-        for (int value : newRows_) shiftedNew.insert(value > row ? value - 1 : value);
+        QHash<int, int> shiftedNew;
+        for (auto it = newRows_.cbegin(); it != newRows_.cend(); ++it)
+            shiftedNew.insert(it.key() > row ? it.key() - 1 : it.key(), it.value());
         newRows_ = std::move(shiftedNew);
         QSet<int> shiftedDeleted;
         for (int value : deletedRows_) shiftedDeleted.insert(value > row ? value - 1 : value);
@@ -793,7 +794,8 @@ QueryResultModel::PasteResult QueryResultModel::paste(
     };
     QVector<PendingCell> pending;
     QSet<int> appliedRows;
-    const bool canAppend = startRow < rowCount() && isNewRow(startRow);
+    const bool importing = startRow == rowCount() && grid.importLines.size() == grid.rows.size();
+    const bool canAppend = importing || (startRow < rowCount() && isNewRow(startRow));
     const int inputRowCount = static_cast<int>(grid.rows.size());
     const int requiredRows = startRow + inputRowCount;
     const int rowsToAdd = qMax(0, requiredRows - rowCount());
@@ -884,7 +886,7 @@ QueryResultModel::PasteResult QueryResultModel::paste(
     }
 
     if (canAppend) {
-        for (int row = 0; row < rowsToAdd; ++row) addRow();
+        for (int row = 0; row < rowsToAdd; ++row) addRow(importing ? grid.importLines.at(row) : 0);
         result.addedRows = rowsToAdd;
     }
     for (const PendingCell& cell : pending) {
@@ -957,9 +959,11 @@ int QueryResultModel::updatedCount() const {
 }
 
 QString QueryResultModel::insertValidationError(int* row, int* column) const {
-    QList<int> inserted = newRows_.values();
+    QList<int> inserted = newRows_.keys();
     std::sort(inserted.begin(), inserted.end());
     for (int rowIndex : inserted) {
+        const int line = newRows_.value(rowIndex);
+        const QString prefix = line > 0 ? QStringLiteral("导入文件第 %1 行，").arg(line) : QString{};
         for (int columnIndex = 0; columnIndex < columns_.size(); ++columnIndex) {
             const ColumnEditInfo info = columnIndex < editContext_.columns.size()
                 ? editContext_.columns.at(columnIndex) : ColumnEditInfo{};
@@ -967,13 +971,13 @@ QString QueryResultModel::insertValidationError(int* row, int* column) const {
                 && !dirtyColumns_.value(rowIndex).contains(columnIndex)) {
                 if (row != nullptr) *row = rowIndex;
                 if (column != nullptr) *column = columnIndex;
-                return QStringLiteral("新增行缺少必填列：%1").arg(columns_.at(columnIndex));
+                return prefix + QStringLiteral("新增行缺少必填列：%1").arg(columns_.at(columnIndex));
             }
         }
         if (dirtyColumns_.value(rowIndex).isEmpty()) {
             if (row != nullptr) *row = rowIndex;
             if (column != nullptr) *column = 0;
-            return QStringLiteral("新增行没有填写任何字段。");
+            return prefix + QStringLiteral("新增行没有填写任何字段。");
         }
     }
     return {};
@@ -981,7 +985,7 @@ QString QueryResultModel::insertValidationError(int* row, int* column) const {
 
 QVector<RowChange> QueryResultModel::changes(int resultIndex) const {
     QVector<RowChange> output;
-    QSet<int> changedRows = newRows_;
+    QSet<int> changedRows(newRows_.keyBegin(), newRows_.keyEnd());
     for (int row : dirtyColumns_.keys()) changedRows.insert(row);
     changedRows += deletedRows_;
     QList<int> rows = changedRows.values();
@@ -992,6 +996,7 @@ QVector<RowChange> QueryResultModel::changes(int resultIndex) const {
             : newRows_.contains(rowIndex) ? RowChange::Kind::Insert : RowChange::Kind::Update;
         change.resultIndex = resultIndex;
         change.sourceRow = rowIndex;
+        change.importFileLine = newRows_.value(rowIndex);
         change.schema = editContext_.schema;
         change.table = editContext_.table;
         change.keyColumns = editContext_.keyColumns;
@@ -1085,7 +1090,7 @@ void QueryResultModel::revertChanges() {
     rows_ = originalRows_;
     typedRows_ = originalTypedRows_;
     nullCells_ = originalNullCells_;
-    QList<int> inserted = newRows_.values();
+    QList<int> inserted = newRows_.keys();
     std::sort(inserted.begin(), inserted.end(), std::greater<int>());
     for (int row : inserted) {
         rows_.removeAt(row);

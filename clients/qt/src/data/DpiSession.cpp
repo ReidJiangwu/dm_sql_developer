@@ -6,7 +6,7 @@
 #include <QUuid>
 
 #include "DatabaseTextDecoder.h"
-#include "DpiSqlText.h"
+#include "DpiDiagnostics.h"
 
 #include "ConnectionFailure.h"
 
@@ -20,6 +20,7 @@ extern "C" {
 #include "XlsxWriter.h"
 #include "../core/EditableQuery.h"
 #include "../core/RuntimeErrorParser.h"
+#include "../core/DmExecutionPlanParser.h"
 #include "../core/SqlSafetyAnalyzer.h"
 #include "../core/TestCallBuilder.h"
 
@@ -39,6 +40,7 @@ extern "C" {
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -373,7 +375,8 @@ TestBindStorage makeTestBind(const TestArgument& argument) {
     return storage;
 }
 
-QString testBindOutput(const TestBindStorage& storage) {
+template<typename Storage>
+QString bindOutputText(const Storage& storage, const QByteArray& bytes) {
     if (storage.indicator == DSQL_NULL_DATA) return {};
     if (storage.cType == DSQL_C_SBIGINT) return QString::number(storage.integer);
     if (storage.cType == DSQL_C_DOUBLE) return QString::number(storage.floating, 'g', 15);
@@ -398,9 +401,14 @@ QString testBindOutput(const TestBindStorage& storage) {
             .arg(storage.timestamp.second, 2, 10, QLatin1Char('0'))
             .arg(storage.timestamp.fraction / 1'000'000, 3, 10, QLatin1Char('0'));
     }
-    const qsizetype length = std::clamp<slength>(
-        storage.indicator, 0, storage.text.size() - 1);
-    return reid::data::decodeDatabaseText(storage.text.constData(), length);
+    const bool binary = storage.cType == DSQL_C_BINARY;
+    const qsizetype capacity = bytes.size() - (binary ? 0 : 1);
+    const qsizetype length = std::clamp<slength>(storage.indicator, 0, capacity);
+    QString text = binary ? QString::fromLatin1(bytes.left(length).toHex())
+                          : reid::data::decodeDatabaseText(bytes.constData(), length);
+    if (storage.indicator > capacity || storage.indicator < 0)
+        text += QStringLiteral(" [输出已截断]");
+    return text;
 }
 
 QString stateText(SessionState state) {
@@ -790,15 +798,6 @@ QByteArray sqlLiteral(const QString& value) {
     return quotedLiteral(value).toUtf8();
 }
 
-QString diagnosticHandleName(sdint2 handleType) {
-    switch (handleType) {
-    case DSQL_HANDLE_ENV: return QStringLiteral("ENV");
-    case DSQL_HANDLE_DBC: return QStringLiteral("DBC");
-    case DSQL_HANDLE_STMT: return QStringLiteral("STMT");
-    default: return QString::number(handleType);
-    }
-}
-
 QString candidateRejection(
         const ConnectionProfile& profile, const ObservedDatabaseIdentity& observed) {
     const bool verificationRequired =
@@ -833,65 +832,8 @@ DpiSession::~DpiSession() {
 SessionError DpiSession::diagnostic(
     sdint2 handleType, dhandle handle, QString category, QString recovery,
     DPIRETURN returnCode) {
-    if (handleType == DSQL_HANDLE_STMT) {
-        const QString encodingError = reid::data::takeSqlEncodingError(handle);
-        if (!encodingError.isEmpty()) {
-            return {QStringLiteral("Encoding"), 0, encodingError,
-                QStringLiteral("在连接高级设置中选择 UTF-8，重新连接后再执行。")};
-        }
-    }
-    SessionError error;
-    error.category = std::move(category);
-    error.recovery = std::move(recovery);
-    QStringList messages;
-    DPIRETURN diagnosticReturn = DSQL_NO_DATA;
-    int diagnosticRecords = 0;
-    for (int record = 1; record <= std::numeric_limits<sdint2>::max(); ++record) {
-        sdint4 code = 0;
-        sdint2 length = 0;
-        std::array<char16_t, 2048> message{};
-        DPIRETURN result = dpi_get_diag_recW(handleType, handle, static_cast<sdint2>(record), &code,
-            reinterpret_cast<sdbyte*>(message.data()),
-            static_cast<sdint2>(message.size() * sizeof(char16_t)), &length);
-        diagnosticReturn = result;
-        if (result == DSQL_NO_DATA) break;
-        if (!DSQL_SUCCEEDED(result)) { error.diagnosticsComplete = false; break; }
-        ++diagnosticRecords;
-        if (record == 1) error.code = code;
-        QString text = QString::fromUtf16(message.data(), qBound(0,
-            static_cast<int>(length / static_cast<sdint2>(sizeof(char16_t))),
-            static_cast<int>(message.size() - 1)));
-        if (result == DSQL_SUCCESS_WITH_INFO) {
-            // The field API has a slength buffer size, unlike get_diag_rec's sdint2.
-            // Grow on truncation instead of silently dropping long root causes.
-            for (slength capacity = 8192; capacity <= 16 * 1024 * 1024; capacity *= 2) {
-                std::vector<char16_t> full(static_cast<size_t>(capacity / 2), 0);
-                slength actual = 0;
-                result = dpi_get_diag_fieldW(handleType, handle, static_cast<sdint2>(record),
-                    DSQL_DIAG_MESSAGE_TEXT, full.data(), capacity, &actual);
-                if (DSQL_SUCCEEDED(result)) {
-                    const auto end = std::find(full.cbegin(), full.cend(), char16_t(0));
-                    text = QString::fromUtf16(full.data(), static_cast<qsizetype>(end - full.cbegin()));
-                }
-                if (result != DSQL_SUCCESS_WITH_INFO) break;
-            }
-            if (result != DSQL_SUCCESS) error.diagnosticsComplete = false;
-        }
-        error.diagnostics.append({code, text});
-        if (!text.isEmpty()) {
-            messages.push_back(text.trimmed());
-        }
-        if (record == std::numeric_limits<sdint2>::max()) error.diagnosticsComplete = false;
-    }
-    error.message = messages.isEmpty()
-        ? QStringLiteral("DPI 未返回详细错误信息。")
-        : messages.join(QLatin1Char('\n'));
-    error.technical = QStringLiteral(
-        "dpiReturn=%1; handle=%2; diagnosticReturn=%3; diagnosticRecords=%4")
-        .arg(static_cast<int>(returnCode))
-        .arg(diagnosticHandleName(handleType))
-        .arg(static_cast<int>(diagnosticReturn))
-        .arg(diagnosticRecords);
+    SessionError error = reid::data::readDpiDiagnostic(handleType, handle,
+        std::move(category), std::move(recovery), returnCode);
     if (indicatesScriptOutputOverflow(error)) {
         error.recovery = QStringLiteral(
             "关闭当前窗口的“服务器输出”后重试；如需输出，开启时使用最大 1000000 字节缓冲区。");
@@ -1429,7 +1371,8 @@ void DpiSession::executeBound(QString sql, QString displaySql, QVector<EditCellV
 
 void DpiSession::executeBoundForExecution(
         QString sql, QString displaySql, QVector<EditCellValue> values, quint64 executionId) {
-    executeInternal(std::move(sql), false, std::move(values), std::move(displaySql), executionId);
+    const bool plan = DmExecutionPlan::isExplainStatement(sql);
+    executeInternal(std::move(sql), plan, std::move(values), std::move(displaySql), executionId);
 }
 
 bool DpiSession::initializeApplicationSession(SessionError* error) {
@@ -1439,6 +1382,7 @@ bool DpiSession::initializeApplicationSession(SessionError* error) {
 
 void DpiSession::executeTest(TestInvocation invocation) {
     TestExecutionResult execution;
+    execution.routineCallStatus = QStringLiteral("本次执行未采集调用链路。");
     if (!connected_) {
         execution.errorMessage = QStringLiteral("Test Window 尚未连接数据库。");
         execution.transactionState = TestTransactionState::ConnectionLost;
@@ -1586,14 +1530,15 @@ void DpiSession::executeTest(TestInvocation invocation) {
         return;
     }
     if (!DSQL_SUCCEEDED(result)) {
-        execution.scriptOutput = scriptOutputText();
         SessionError detail = diagnostic(DSQL_HANDLE_STMT, statement_,
             QStringLiteral("Program"), QStringLiteral("检查参数值、程序权限和错误堆栈后重试。"));
         execution.errorCode = detail.code;
         execution.errorMessage = detail.message;
         execution.errorFrames = RuntimeErrorParser::parse(
             detail.message, invocation.target.schema);
+        execution.scriptOutput = scriptOutputText();
         const bool brokenConnection = connectionIsBroken(detail);
+        if (executionSubmitted && !brokenConnection) readTestRoutineCalls(execution);
         const bool transactionKnown = !executionSubmitted || brokenConnection
             || refreshTransactionState();
         if (executionSubmitted && !brokenConnection && !transactionKnown && !dirty_) {
@@ -1634,6 +1579,7 @@ void DpiSession::executeTest(TestInvocation invocation) {
 
     execution.succeeded = true;
     execution.scriptOutput = scriptOutputText();
+    readTestRoutineCalls(execution);
     const bool transactionKnown = refreshTransactionState();
     if (!transactionKnown && !dirty_) {
         dirty_ = true;
@@ -1653,7 +1599,7 @@ void DpiSession::executeTest(TestInvocation invocation) {
                 ? argument.value : QString(),
             argument.parameter.direction == ProgramParameterDirection::InOut
                 && argument.isNull,
-            isNull ? QString() : testBindOutput(binding),
+            isNull ? QString() : bindOutputText(binding, binding.text),
             isNull, argument.parameter.direction});
     }
     if (!execution.scriptOutput.isEmpty()) emit scriptOutput(execution.scriptOutput);
@@ -1668,12 +1614,84 @@ void DpiSession::executeTest(TestInvocation invocation) {
     emit stateChanged(SessionState::Connected, QStringLiteral("已连接"));
 }
 
+void DpiSession::readTestRoutineCalls(TestExecutionResult& execution) {
+    sdint4 executionId = -1;
+#ifdef DSQL_DIAG_EXECID
+    // The DM8 Windows DPI diagnostic header writes a 32-bit execution ID.
+    if (!DSQL_SUCCEEDED(dpi_get_diag_field(DSQL_HANDLE_STMT, statement_, 1,
+            DSQL_DIAG_EXECID, &executionId, sizeof(executionId), nullptr))) {
+        executionId = -1;
+    }
+#endif
+    if (executionId <= 0) {
+        execution.routineCallStatus = QStringLiteral("驱动未返回本次执行号，无法读取调用链路。");
+        return;
+    }
+
+    const QString sql = QStringLiteral(
+        "SELECT \"LEVEL\", CALLER, METHOD, SEQ, EXEC_CNT, TIME_USED "
+        "FROM V$DMSQL_EXEC_TIME WHERE EXEC_ID=%1 AND TYPE$='METHOD' "
+        "AND LENGTH(TRIM(METHOD)) > 0 AND METHOD <> '$$STUB' AND EXEC_CNT > 0 "
+        "ORDER BY \"LEVEL\", CALLER, SEQ, METHOD")
+        .arg(executionId);
+    dhstmt traceStatement = nullptr;
+    DPIRETURN status = dpi_alloc_stmt(connection_, &traceStatement);
+    if (DSQL_SUCCEEDED(status)) {
+        // An optional diagnostic read must not hold up Test Window indefinitely.
+        status = dpi_set_stmt_attr(traceStatement, DSQL_ATTR_QUERY_TIMEOUT,
+            reinterpret_cast<dpointer>(static_cast<intptr_t>(3)), 0);
+    }
+    if (DSQL_SUCCEEDED(status)) {
+        reid::data::DpiSqlText traceSql(sql, profile_.sqlTextEncoding);
+        status = traceSql.execute(traceStatement);
+    }
+    while (DSQL_SUCCEEDED(status) && !cancelRequested_.load()) {
+        ulength fetched = 0;
+        status = dpi_fetch(traceStatement, &fetched);
+        if (status == DSQL_NO_DATA || !DSQL_SUCCEEDED(status)) break;
+        QStringList cells;
+        for (udint2 column = 1; column <= 6; ++column) {
+            const CellValue cell = readTextCell(traceStatement, column, 0);
+            if (!cell.success) {
+                status = DSQL_ERROR;
+                break;
+            }
+            cells.append(cell.isNull ? QString() : cell.text);
+        }
+        if (DSQL_SUCCEEDED(status)) {
+            execution.routineCalls.append(TestRoutineCall{
+                cells[0], cells[1], cells[2], cells[3], cells[4], cells[5]});
+        }
+    }
+    if (traceStatement != nullptr) {
+        dpi_close_cursor(traceStatement);
+        dpi_free_stmt(traceStatement);
+    }
+
+    if (cancelRequested_.load()) {
+        execution.routineCallStatus = QStringLiteral("调用链路读取已停止。");
+    } else if (status != DSQL_NO_DATA && !DSQL_SUCCEEDED(status)) {
+        execution.routineCallStatus = QStringLiteral(
+            "执行号 %1，读取调用链路失败。请检查当前账号能否查询 V$DMSQL_EXEC_TIME。")
+            .arg(executionId);
+    } else if (execution.routineCalls.isEmpty()) {
+        execution.routineCallStatus = QStringLiteral(
+            "执行号 %1，达梦未返回调用记录。请确认脚本已进入程序且 DMSQL 监控已开启。")
+            .arg(executionId);
+    } else {
+        execution.routineCallStatus = QStringLiteral("执行号 %1，%2 条调用位置，重复调用按位置汇总。")
+            .arg(executionId).arg(execution.routineCalls.size());
+    }
+}
+
 void DpiSession::executePlan(QString sql) {
     executePlanForExecution(std::move(sql), 0);
 }
 
 void DpiSession::executePlanForExecution(QString sql, quint64 executionId) {
-    executeInternal(QStringLiteral("EXPLAIN FOR ") + sql, true, {}, {}, executionId);
+    const QString planSql = DmExecutionPlan::isExplainStatement(sql)
+        ? sql : QStringLiteral("EXPLAIN FOR ") + sql;
+    executeInternal(planSql, true, {}, {}, executionId);
 }
 
 QString DpiSession::queryDatabaseVersion(QString* error) {
@@ -1814,7 +1832,7 @@ void DpiSession::executeInternal(
     emit stateChanged(SessionState::Executing, stateText(SessionState::Executing));
 
     currentSql_ = displaySql;
-    editContext_ = resolveEditContext(displaySql);
+    editContext_ = planMode ? ResultEditContext{} : resolveEditContext(displaySql);
     SessionError contextError;
     if(!initializeApplicationSession(&contextError)){
         stampErrorIdentity(&contextError,executionId);reportFailure(contextError);
@@ -1877,7 +1895,6 @@ void DpiSession::executeInternal(
             return;
         }
     }
-    QVector<EditBindStorage> bindings;
     const bool prepared = !values.isEmpty();
     bool cancelSent = false;
     QString executionStage;
@@ -1885,15 +1902,34 @@ void DpiSession::executeInternal(
     if (prepared) {
         result = sqlText.prepare(statement_);
         executionStage = QString::fromLatin1(sqlText.operationName());
-        bindings.reserve(values.size());
-        for (const EditCellValue& value : values) bindings.append(makeEditBind(value));
-        for (int index = 0; DSQL_SUCCEEDED(result) && index < bindings.size(); ++index) {
-            EditBindStorage& binding = bindings[index];
+        // Bind storage must survive fetchMore and a suspended statement.
+        auto bindings = std::make_shared<QVector<EditBindStorage>>();
+        bindings->reserve(values.size());
+        for (const auto& value : values) bindings->append(makeEditBind(value));
+        for (int index = 0; DSQL_SUCCEEDED(result) && index < bindings->size(); ++index) {
+            auto& binding = (*bindings)[index];
+            const auto direction = values[index].direction;
+            if (direction != BindDirection::In
+                    && (binding.cType == DSQL_C_NCHAR || binding.cType == DSQL_C_BINARY)) {
+                if (binding.bytes.size() < kTestOutputBufferSize)
+                    binding.bytes.append(QByteArray(kTestOutputBufferSize - binding.bytes.size(), '\0'));
+                binding.columnSize = binding.sqlType == DSQL_DEC ? 38 : binding.bytes.size() - 1;
+            }
+            const sdint2 mode = direction == BindDirection::In ? DSQL_PARAM_INPUT
+                : direction == BindDirection::Out ? DSQL_PARAM_OUTPUT : DSQL_PARAM_INPUT_OUTPUT;
             executionStage = QStringLiteral("dpi_bind_param");
             result = dpi_bind_param(statement_, static_cast<udint2>(index + 1),
-                DSQL_PARAM_INPUT, binding.cType, binding.sqlType, binding.columnSize,
+                mode, binding.cType, binding.sqlType, binding.columnSize,
                 binding.scale, binding.data(), binding.bufferLength(), &binding.indicator);
         }
+        publishBindOutputs_ = [this, bindings, values = std::move(values), executionId]() {
+            for (int index = 0; index < values.size(); ++index) {
+                if (values[index].direction == BindDirection::In) continue;
+                const auto& bound = bindings->at(index);
+                emit bindOutput(executionId, values[index].parameterName,
+                    bindOutputText(bound, bound.bytes), bound.indicator == DSQL_NULL_DATA);
+            }
+        };
         if (DSQL_SUCCEEDED(result)) {
             if (!asyncExecution) beginSynchronousExecution(statement_);
             executionStage = QStringLiteral("dpi_exec");
@@ -1933,6 +1969,26 @@ void DpiSession::executeInternal(
     }
 
     const qint64 executionElapsedMs = executionTimer_.elapsed();
+    // EXPLAIN can return text in its diagnostic header with zero result
+    // columns. Capture the header before any other DPI diagnostics or probes.
+    QString diagnosticPlan;
+    if (planMode && DSQL_SUCCEEDED(result) && !cancelSent && !cancelRequested_.load()) {
+        QByteArray buffer(4096, '\0');
+        slength length = 0;
+        const auto readPlan = [&]() {
+            return dpi_get_diag_field(DSQL_HANDLE_STMT, statement_, 1, DSQL_DIAG_EXPLAIN,
+                buffer.data(), buffer.size(), &length);
+        };
+        DPIRETURN status = readPlan();
+        if (DSQL_SUCCEEDED(status) && length >= buffer.size()
+                && length < std::numeric_limits<int>::max()) {
+            buffer.resize(length + 1);
+            status = readPlan();
+        }
+        if (DSQL_SUCCEEDED(status) && length > 0 && length < buffer.size()) {
+            diagnosticPlan = reid::data::decodeDatabaseText(buffer.constData(), length);
+        }
+    }
     // Capture native diagnostics before health probes or statement cleanup.
     SessionError executionError;
     if (!DSQL_SUCCEEDED(result) || result == DSQL_SUCCESS_WITH_INFO) {
@@ -1970,7 +2026,7 @@ void DpiSession::executeInternal(
     }
     updateTransactionStateAfterExecution(true);
     captureScriptOutput();
-    prepareCurrentResult(executionTimer_.elapsed());
+    prepareCurrentResult(executionTimer_.elapsed(), diagnosticPlan);
 }
 
 void DpiSession::setScriptOutputEnabled(bool enabled) {
@@ -2182,7 +2238,8 @@ void DpiSession::setCurrentSchema(QString schema) {
 }
 
 void DpiSession::captureScriptOutput() {
-    if (!scriptOutputEnabled_) return;
+    // Always drain DSQL_DIAG_PRINT_INFO so native DM8 PRINT statements surface
+    // immediately even when DBMS_OUTPUT is disabled.
     const QString output = scriptOutputText();
     if (!output.isEmpty()) {
         emit scriptOutput(output);
@@ -2193,19 +2250,28 @@ QString DpiSession::scriptOutputText() {
     if (statement_ == nullptr) {
         return {};
     }
+    constexpr qsizetype maxBytes = 16 * 1024 * 1024;
     QByteArray buffer(kScriptOutputBufferSize, '\0');
     slength length = 0;
-    const DPIRETURN result = dpi_get_diag_field(DSQL_HANDLE_STMT, statement_, 1,
-        DSQL_DIAG_PRINT_INFO, buffer.data(), buffer.size(), &length);
-    if (!DSQL_SUCCEEDED(result) || length <= 0) {
-        return {};
+    auto readOutput = [&]() {
+        return dpi_get_diag_field(DSQL_HANDLE_STMT, statement_, 1,
+            DSQL_DIAG_PRINT_INFO, buffer.data(), buffer.size(), &length);
+    };
+    DPIRETURN status = readOutput();
+    if (!DSQL_SUCCEEDED(status) || length <= 0) return {};
+    if (length >= buffer.size()) {
+        const QByteArray prefix = buffer;
+        buffer.resize(std::min<slength>(length, maxBytes) + 1);
+        status = readOutput();
+        if (!DSQL_SUCCEEDED(status) || length <= 0)
+            return reid::data::decodeDatabaseText(prefix.constData(), prefix.size() - 1)
+                + QStringLiteral("\n[后续输出读取失败，仅显示首段]");
     }
-    const qsizetype available = std::min<slength>(
-        length, static_cast<slength>(buffer.size() - 1));
-    QString output = QString::fromUtf8(buffer.constData(), available);
-    if (output.contains(QChar::ReplacementCharacter)) {
-        output = QString::fromLocal8Bit(buffer.constData(), available);
-    }
+    QString output = reid::data::decodeDatabaseText(buffer.constData(),
+        std::min<slength>(length, buffer.size() - 1));
+    if (length >= buffer.size())
+        output += QStringLiteral("\n[客户端显示上限 %1 字节，服务器输出共 %2 字节]")
+            .arg(maxBytes).arg(length);
     output.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     if (output.endsWith(QLatin1Char('\n'))) {
         output.chop(1);
@@ -2232,12 +2298,31 @@ bool DpiSession::clearScriptOutputAfterOverflow() {
     return true;
 }
 
-void DpiSession::prepareCurrentResult(qint64 elapsedMs) {
+void DpiSession::prepareCurrentResult(qint64 elapsedMs, const QString& diagnosticPlan) {
     sdint2 columnCount = 0;
     const DPIRETURN result = dpi_number_columns(statement_, &columnCount);
     if (!successful(result, DSQL_HANDLE_STMT, statement_, QStringLiteral("Resource"),
             QStringLiteral("关闭当前结果并重新执行。"))) {
         clearStatement();
+        return;
+    }
+    if (columnCount <= 0 && !diagnosticPlan.trimmed().isEmpty()) {
+        QueryBatch batch;
+        batch.query = true;
+        batch.resultIndex = resultIndex_;
+        batch.elapsedMs = elapsedMs;
+        batch.columns = {QStringLiteral("EXECUTION_PLAN")};
+        for (const QString& line : diagnosticPlan.split(QLatin1Char('\n'))) {
+            batch.rows.append(QStringList{line.endsWith(QLatin1Char('\r')) ? line.chopped(1) : line});
+        }
+        executionRows_ += batch.rows.size();
+        emitBatch(std::move(batch));
+        advanceResult(elapsedMs);
+        return;
+    }
+    if (columnCount <= 0 && planMode_) {
+        // An empty/intermediate plan result has no affected-row count.
+        advanceResult(elapsedMs);
         return;
     }
     if (columnCount <= 0) {
@@ -2483,6 +2568,7 @@ void DpiSession::advanceResult(qint64 elapsedMs) {
     }
     if (result == DSQL_NO_DATA || result == DSQL_PARAM_DATA_AVAILABLE) {
         updateTransactionStateAfterExecution(true);
+        if (publishBindOutputs_) publishBindOutputs_();
         clearStatement(true, true);
         emitExecutionFinished(true, 0, QStringLiteral("执行完成。"), planMode_);
         emit stateChanged(SessionState::Connected, QStringLiteral("执行完成"));
@@ -2672,6 +2758,7 @@ void DpiSession::suspendExecution() {
     saved.startMs = std::move(executionStartMs_);
     saved.timer = std::move(executionTimer_);
     saved.summaryEmitted = std::move(executionSummaryEmitted_);
+    saved.publishBindOutputs = std::move(publishBindOutputs_);
     saved.planMode = std::move(planMode_);
     retainedExecutions_.insert(executionId_, std::move(saved));
     statement_ = nullptr;
@@ -2705,6 +2792,7 @@ bool DpiSession::restoreExecution(quint64 executionId) {
     executionStartMs_ = std::move(saved.startMs);
     executionTimer_ = std::move(saved.timer);
     executionSummaryEmitted_ = std::move(saved.summaryEmitted);
+    publishBindOutputs_ = std::move(saved.publishBindOutputs);
     planMode_ = std::move(saved.planMode);
     executionId_ = executionId;
     return true;
@@ -2786,40 +2874,71 @@ void DpiSession::rollback() {
 }
 
 void DpiSession::applyChanges(QVector<RowChange> changes) {
-    if (!connected_ || changes.isEmpty()) return;
+    if (changes.isEmpty()) return;
+    if (!connected_) {
+        SessionError error{QStringLiteral("Connection"), 0, QStringLiteral("网格保存前连接已断开。"),
+            QStringLiteral("网格修改仍保留，请重新连接并核对数据。")};
+        error.gridSaveError = true;
+        emit failed(error);
+        return;
+    }
     emit stateChanged(SessionState::Executing,
         QStringLiteral("正在保存 %1 行修改").arg(changes.size()));
     clearStatement();
     int applied = 0;
     SessionError error;
-    for (int start = 0; start < changes.size(); start += 500) {
-        const int end = std::min(start + 500, static_cast<int>(changes.size()));
-        for (int index = start; index < end; ++index) {
-            if (!applyChange(changes[index], &error)) {
-                dpi_rollback(connection_);
-                dirty_ = false;
-                emit transactionStateChanged(false);
-                reportFailure(error);
-                return;
-            }
-            ++applied;
+    auto rollbackAfterFailure = [this](SessionError failure) {
+        failure.gridSaveError = true;
+        const DPIRETURN rollbackResult = dpi_rollback(connection_);
+        if (DSQL_SUCCEEDED(rollbackResult)) {
+            dirty_ = false;
+            failure.message += QStringLiteral("\n当前会话事务已回滚，网格修改仍保留。");
+            reportFailure(std::move(failure), false);
+            emit transactionStateChanged(false);
+            return;
         }
+        const SessionError rollbackError = diagnostic(DSQL_HANDLE_DBC, connection_,
+            QStringLiteral("Transaction"), {}, rollbackResult);
+        failure.gridRollbackUnconfirmed = true;
+        failure.message += QStringLiteral("\n回滚结果未知。回滚错误 %1：%2")
+            .arg(rollbackError.code).arg(rollbackError.message);
+        failure.technical += QStringLiteral("; rollback={%1}").arg(rollbackError.technical);
+        if (connectionIsBroken(rollbackError) || indicatesBrokenConnection(failure)) {
+            failure.category = QStringLiteral("OutcomeUnknown");
+            reportBrokenConnection(std::move(failure));
+        } else {
+            dirty_ = true;
+            emit transactionStateChanged(true);
+            failure.recovery = QStringLiteral("请在当前会话核对事务并回滚后再保存。");
+            reportFailure(std::move(failure), false);
+        }
+    };
+    for (const RowChange& change : changes) {
+        if (!applyChange(change, &error)) {
+            error.failedGridResult = change.resultIndex;
+            error.failedGridRow = change.sourceRow;
+            QString location = QStringLiteral("待保存记录 %1/%2").arg(applied + 1).arg(changes.size());
+            if (change.importFileLine > 0)
+                location += QStringLiteral("，导入文件第 %1 行").arg(change.importFileLine);
+            error.message.prepend(location + QStringLiteral("："));
+            rollbackAfterFailure(std::move(error));
+            return;
+        }
+        ++applied;
     }
     const DPIRETURN result = dpi_commit(connection_);
     if (!DSQL_SUCCEEDED(result)) {
-        SessionError error = diagnostic(DSQL_HANDLE_DBC, connection_,
-            QStringLiteral("Transaction"),
-            QStringLiteral("不要重复保存；重新连接并刷新后核对实际数据。"));
-        if (connectionIsBroken(error)) {
+        error = diagnostic(DSQL_HANDLE_DBC, connection_, QStringLiteral("Transaction"),
+            QStringLiteral("不要重复保存；请核对实际数据。"), result);
+        if (connectionIsBroken(error) || indicatesExecutionTimeout(error)) {
             error.category = QStringLiteral("OutcomeUnknown");
-            error.message = QStringLiteral("网格修改提交结果未知：%1").arg(error.message);
+            error.message.prepend(QStringLiteral("网格修改提交结果未知："));
+            error.gridSaveError = true;
             reportBrokenConnection(std::move(error));
         } else {
-            dpi_rollback(connection_);
-            reportFailure(std::move(error), false);
+            error.message.prepend(QStringLiteral("网格修改提交失败："));
+            rollbackAfterFailure(std::move(error));
         }
-        dirty_ = false;
-        emit transactionStateChanged(false);
         return;
     }
     dirty_ = false;
@@ -3975,15 +4094,27 @@ void DpiSession::clearStatement(bool graceful, bool retainLobs) {
     pendingTypedRow_.clear();
     pendingNullRow_.clear();
     hasPendingRow_ = false;
+    publishBindOutputs_ = {};
 }
 
 void DpiSession::clearConnection(bool graceful) {
     clearRetainedExecutions(graceful);
     clearStatement(graceful);
-    if (graceful && connected_ && dirty_) {
-        dpi_rollback(connection_);
-    }
     if (graceful && connected_) {
+        if (dirty_) {
+            dpi_rollback(connection_);
+        } else {
+            // All sessions run in manual-commit mode (DSQL_AUTOCOMMIT_OFF).
+            // If only read-only queries ran (no pending DML), commit cleanly on
+            // close to release DM8 read-only transaction and dictionary pins.
+            sdint4 trxState = DSQL_TRX_COMPLETE;
+            sdint4 length = 0;
+            if (DSQL_SUCCEEDED(dpi_get_con_attr(connection_, DSQL_ATTR_TRX_STATE,
+                    &trxState, static_cast<sdint4>(sizeof(trxState)), &length))
+                    && trxState == DSQL_TRX_ACTIVE) {
+                dpi_commit(connection_);
+            }
+        }
         dpi_logout(connection_);
     }
     if (connection_ != nullptr) {
@@ -4190,7 +4321,7 @@ void DpiSession::reportFailure(SessionError error, bool inspectActiveConnection)
 
 void DpiSession::stampErrorIdentity(
         SessionError* error, quint64 requestedExecutionId) const {
-    if (error == nullptr) return;
+    if (error == nullptr || error->gridSaveError) return;
     if (error->executionId == 0) {
         error->executionId = requestedExecutionId != 0
             ? requestedExecutionId : executionInProgress_ ? executionId_ : 0;

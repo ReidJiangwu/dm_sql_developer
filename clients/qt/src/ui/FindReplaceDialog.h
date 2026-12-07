@@ -10,6 +10,7 @@ class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
+class QTextEdit;
 class QWidget;
 
 class FindReplaceDialog final : public QDialog {
@@ -26,6 +27,7 @@ private:
     void replaceCurrent();
     void replaceAll();
     [[nodiscard]] bool findInText(QPlainTextEdit* editor, bool backward);
+    [[nodiscard]] bool findInRichText(QTextEdit* editor, bool backward);
     [[nodiscard]] bool findInItems(QAbstractItemView* view, bool backward);
     void updateMode();
     bool syncTarget();

@@ -1,7 +1,14 @@
 <RCC>
     <qresource prefix="/sounds">
-        <file alias="ding.wav">sounds/ding.wav</file>
-        <file alias="chime.wav">sounds/chime.wav</file>
-        <file alias="rising.wav">sounds/rising.wav</file>
+        <file alias="guzheng.wav">sounds/guzheng.wav</file>
+        <file alias="singing-bowl.wav">sounds/singing-bowl.wav</file>
+        <file alias="kalimba.wav">sounds/kalimba.wav</file>
+        <file alias="celesta.wav">sounds/celesta.wav</file>
+        <file alias="marimba.wav">sounds/marimba.wav</file>
+        <file alias="electric-piano.wav">sounds/electric-piano.wav</file>
+        <file alias="glass-harp.wav">sounds/glass-harp.wav</file>
+        <file alias="bamboo-raindrops.wav">sounds/bamboo-raindrops.wav</file>
+        <file alias="harp.wav">sounds/harp.wav</file>
+        <file alias="cloud-pulse.wav">sounds/cloud-pulse.wav</file>
     </qresource>
 </RCC>

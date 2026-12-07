@@ -319,7 +319,7 @@ CommandDocumentWidget::CommandDocumentWidget(int documentNumber, QWidget* parent
                         .arg(QDir::toNativeSeparators(path));
                 }
                 menu->addSeparator();
-                QAction* open = menu->addAction(QStringLiteral("引用文件"));
+                QAction* open = menu->addAction(QStringLiteral("打开引用文件"));
                 open->setObjectName(QStringLiteral("commandOpenReferencedFile"));
                 open->setToolTip(error.isEmpty() ? QDir::toNativeSeparators(path) : error);
                 connect(open, &QAction::triggered, this, [this, path, error]() {
@@ -762,7 +762,13 @@ CommandDocumentWidget::CommandDocumentWidget(int documentNumber, QWidget* parent
         updateActions();
     });
     connect(session_, &DpiSession::sessionEpochChanged, this,
-        [this](quint64 epoch) { sessionEpoch_ = epoch; });
+        [this](quint64 epoch) {
+            // A rejected candidate leaves the old session and its workers usable.
+            // Retire old workers only after DPI has adopted a new physical session.
+            if (epoch != sessionEpoch_ && !parallelCoordinator_ && !publishReconnecting_)
+                releaseParallelWorkers();
+            sessionEpoch_ = epoch;
+        });
     connect(session_, &DpiSession::failed, this, &CommandDocumentWidget::handleError);
     connect(schemaSelector_->lineEdit(), &QLineEdit::editingFinished, this,
         [this]() { requestSchemaChange(schemaSelector_->currentText()); });
@@ -1215,12 +1221,8 @@ void CommandDocumentWidget::connectDatabase(ConnectionProfile profile, QByteArra
             "当前物理会话已因取消超时被放弃。请关闭此 Command Window 后重新打开。"));
         return;
     }
-    if (parallelCoordinator_ || publishReconnecting_) {
-        state_ = SessionState::Connecting;
-        updateActions();
-    } else {
-        releaseParallelWorkers();
-    }
+    state_ = SessionState::Connecting;
+    updateActions();
     QMetaObject::invokeMethod(session_, &DpiSession::connectToDatabase, Qt::QueuedConnection,
         std::move(profile), std::move(password));
 }
@@ -1250,7 +1252,8 @@ void CommandDocumentWidget::openScriptFile(const QString& path, int revealLine) 
             CommandScriptLoadResult loaded = watcher->result();
             watcher->deleteLater();
             backgroundBusy_ = false;
-            stateDetail_ = isConnected() ? QStringLiteral("已连接") : QStringLiteral("未连接");
+            if (stateDetail_ == QStringLiteral("正在读取脚本"))
+                stateDetail_ = isConnected() ? QStringLiteral("已连接") : QStringLiteral("未连接");
             updateActions();
             if (!loaded.errors.isEmpty()) {
                 QMessageBox::warning(this, QStringLiteral("脚本校验失败"),
@@ -1364,7 +1367,7 @@ void CommandDocumentWidget::saveScript(bool saveAs) {
 
 
 void CommandDocumentWidget::requestObjectAtCursor() {
-    const auto parts = SqlEditor::objectReferenceAt(editor_->toPlainText(), editor_->textCursor().position());
+    const auto parts = editor_->objectReferenceAtPosition(-1, true, true);
     if (!parts.isEmpty()) emit editor_->objectNavigationRequested(parts);
 }
 
@@ -1651,8 +1654,8 @@ bool CommandDocumentWidget::promptVariable(
     layout->addWidget(rememberValue);
     auto* buttons = new QDialogButtonBox(
         QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("使用此值继续"));
-    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消本次执行"));
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("继续"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     auto* footer = new QHBoxLayout();

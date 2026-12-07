@@ -106,6 +106,55 @@
 
 class DbaWorkbenchTestAccess {
 public:
+    static bool sessionMultiSelectScenario(DbaDocumentWidget& document) {
+        auto* table = document.sessions_;
+        table->setSortingEnabled(false);
+        table->clear();
+        table->setColumnCount(3);
+        table->setHorizontalHeaderLabels({QStringLiteral("SESS_ID"), QStringLiteral("SESS_SEQ"), QStringLiteral("IS_SELF")});
+        table->setRowCount(3);
+        for (int row = 0; row < 3; ++row) {
+            table->setItem(row, 0, new QTableWidgetItem(QString::number(100 + row)));
+            table->setItem(row, 1, new QTableWidgetItem(QString::number(200 + row)));
+            table->setItem(row, 2, new QTableWidgetItem(QString::number(row == 2 ? 1 : 0)));
+        }
+        document.state_ = SessionState::Connected;
+        document.profile_.readOnly = false;
+        document.profile_.id = QStringLiteral("session-A");
+        document.sessionGeneration_ = 1;
+        document.sessionSource_ = document.sampledSource();
+        document.hasSessionSnapshot_ = true;
+        const auto select = [&](int row) {
+            table->selectionModel()->select(table->model()->index(row, 0),
+                QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        };
+        select(0);
+        select(1);
+        const bool multiple = table->selectionMode() == QAbstractItemView::ExtendedSelection
+            && document.closeSession_->isEnabled()
+            && document.closeSession_->text() == QStringLiteral("终止会话（2）")
+            && !document.cancelSessionOperation_->isEnabled();
+        select(2);
+        const bool selfProtected = !document.closeSession_->isEnabled();
+        table->setCurrentCell(0, 0);
+        document.fullSqlSessionKey_ = document.selectedSessionKey();
+        document.request_ = DbaDocumentWidget::Request::FullSessionSql;
+        table->setCurrentCell(1, 0);
+        QueryBatch late;
+        late.query = true;
+        late.identity.sessionEpoch = 1;
+        late.rows = {{QStringLiteral("late A SQL")}};
+        document.handleBatch(late);
+        const bool selectionProtected = !document.sessionSql_->toPlainText().contains(QStringLiteral("late A SQL"));
+        document.request_ = DbaDocumentWidget::Request::None;
+        document.profile_.id = QStringLiteral("session-B");
+        document.sessionGeneration_ = 2;
+        document.updateActions();
+        const bool oldRowsProtected = !document.loadSessionSql_->isEnabled() && !document.closeSession_->isEnabled();
+        document.state_ = SessionState::Disconnected;
+        return multiple && selfProtected && selectionProtected && oldRowsProtected;
+    }
+
     static bool parameterDefaultStarsScenario() {
         QTemporaryDir fixture; if (!fixture.isValid()) return false;
         QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -371,6 +420,58 @@ public:
         window.commitLockSnapshot(); window.updateActions();
         check(window.lockContent_->currentWidget() == empty && !window.fitLockGraph_->isEnabled(),
             "LOCK_EMPTY_RETURNS_AFTER_LAST_WAIT_DISAPPEARS");
+        window.state_ = SessionState::Connected;
+        ConnectionProfile profileA, profileB;
+        profileA.name = profileA.id = QStringLiteral("Alpha");
+        profileB.name = profileB.id = QStringLiteral("Beta");
+        window.profile_ = profileA;
+        window.sessionGeneration_ = 1;
+        const auto capture = [&](const QString& source) {
+            window.samplingStartedAt_ = QStringLiteral("2026-12-01 12:00:00");
+            window.pendingLockColumns_ = {"BLOCKER_SESS_ID", "WAITER_SESS_ID", "BLOCKER_SESS_SEQ",
+                "WAITER_SESS_SEQ", "BLOCKER_TRX_ID", "WAITER_TRX_ID", "BLOCKER_SQL", "WAITER_SQL"};
+            window.pendingLockRows_ = {{"101", "102", "3", "4", "5", "6",
+                source + QStringLiteral(" blocker"), source + QStringLiteral(" waiter")}};
+            window.commitLockSnapshot();
+        };
+        capture(profileA.id);
+        const QString fromAlpha = window.lockReport();
+        QStringList opened;
+        QObject::connect(&window, &DbaDocumentWidget::openSqlRequested, &window,
+            [&](const QString& sql, const QString& id) { opened << id + u'/' + sql; });
+        window.openBlockerSql_->click();
+        window.openWaiterSql_->click();
+        check(opened == QStringList{"Alpha/Alpha blocker", "Alpha/Alpha waiter"}
+                && fromAlpha.contains(window.lockUpdatedAt_->text())
+                && window.lockDetails_->toPlainText().contains(window.lockUpdatedAt_->text()),
+            "LOCK_SQL_AND_REPORT_USE_COMMITTED_SOURCE");
+        window.setConnectionPending(profileB, QStringLiteral("正在切换"));
+        window.openBlockerSql_->click();
+        check(opened.size() == 2 && !window.killWaiter_->isEnabled()
+                && window.exportLockReport_->isEnabled() && window.lockReport() == fromAlpha,
+            "LOCK_PENDING_TARGET_CANNOT_USE_PREVIOUS_RELATION");
+        window.pendingProfile_ = {};
+        window.profile_ = profileB;
+        window.sessionGeneration_ = 2;
+        window.showRequestFailure(DbaDocumentWidget::Request::Locks, QStringLiteral("Fixture denied"));
+        window.updateActions();
+        check(window.lockReport() == fromAlpha && window.lockState_->text().contains(QStringLiteral("Beta"))
+                && window.lockState_->text().contains(QStringLiteral("Alpha")) && !window.openWaiterSql_->isEnabled(),
+            "LOCK_FAILED_OTHER_INSTANCE_RETAINS_NAMED_SOURCE");
+        window.request_ = DbaDocumentWidget::Request::Locks;
+        QueryBatch lateLock;
+        lateLock.query = true;
+        lateLock.identity.sessionEpoch = 1;
+        lateLock.columns = {"BLOCKER_SESS_ID", "WAITER_SESS_ID"};
+        lateLock.rows = {{"101", "102"}};
+        window.handleBatch(lateLock);
+        check(window.pendingLockRows_.isEmpty(), "LOCK_OLD_CONNECTION_BATCH_DISCARDED");
+        window.request_ = DbaDocumentWidget::Request::None;
+        capture(profileB.id);
+        window.openWaiterSql_->click();
+        check(opened.last() == QStringLiteral("Beta/Beta waiter") && !window.lockReport().contains(QStringLiteral("Alpha"))
+                && window.lockReport().contains(QStringLiteral("Beta blocker"))
+                && window.lockReport().contains(QStringLiteral("Beta waiter")), "LOCK_REUSED_SIDS_USE_NEW_SNAPSHOT");
         return passed;
     }
 };
@@ -2564,8 +2665,10 @@ public:
             passed &= condition;
         };
         if (scenario == QStringLiteral("output-tab")) {
-            check(window.resultTabs_->count() == 5
+            check(window.resultTabs_->count() == 6
                     && window.resultTabs_->indexOf(window.dbmsOutputPane_) == 2
+                    && window.resultTabs_->widget(4)->objectName() == QStringLiteral("testRoutineCallPage")
+                    && window.resultTabs_->tabText(4) == QStringLiteral("调用链路")
                     && window.dbmsOutputPane_->isAncestorOf(window.scriptOutput_)
                     && !window.messagesPage_->isAncestorOf(window.scriptOutput_),
                 "TEST_DBMS_OUTPUT_SEPARATE_TAB");
@@ -2660,7 +2763,7 @@ public:
             finish(60000);
             check(requests.isEmpty(), "TEST_COMPLETION_SOUND_EXCLUDES_EXACT_MINUTE");
             finish(60001);
-            check(requests == QStringList{QStringLiteral("chime")}, "TEST_COMPLETION_SOUND_DEFAULT");
+            check(requests == QStringList{QStringLiteral("singing-bowl")}, "TEST_COMPLETION_SOUND_DEFAULT");
             window.applyResult(result);
             check(requests.size() == 1, "TEST_COMPLETION_SOUND_ONCE_PER_EXECUTION");
             window.executionSoundPending_ = true;
@@ -2671,7 +2774,7 @@ public:
             check(requests.size() == 1, "TEST_COMPLETION_SOUND_CANCEL_SILENT");
             QSettings settings;
             auto preferences = CompletionSounds::defaults(CompletionSounds::Event::Test);
-            preferences.sound = QStringLiteral("ding");
+            preferences.sound = QStringLiteral("kalimba");
             preferences.thresholdSeconds = 120;
             CompletionSounds::save(CompletionSounds::Event::Test, preferences, settings);
             finish(60001);
@@ -2679,7 +2782,7 @@ public:
             result.succeeded = false;
             result.errorMessage = QStringLiteral("offline fixture failure");
             finish(120001);
-            check(requests == QStringList{QStringLiteral("chime"), QStringLiteral("ding")},
+            check(requests == QStringList{QStringLiteral("singing-bowl"), QStringLiteral("kalimba")},
                 "TEST_COMPLETION_SOUND_FAILURE_FINISHED");
             preferences.enabled = false;
             CompletionSounds::save(CompletionSounds::Event::Test, preferences, settings);
@@ -2742,8 +2845,20 @@ public:
         window.connected_ = true;
         window.profile_.id = QStringLiteral("debug-fixture");
         auto* adapter = window.dmdbg_;
-        if (scenario == QStringLiteral("bundled-start") || scenario == QStringLiteral("entry-failure")
+        const bool packageTrace = scenario == QStringLiteral("package-line-trace");
+        const bool manualControls = scenario == QStringLiteral("manual-entry-controls");
+        const bool rejectProbe = scenario == QStringLiteral("entry-probe-mismatch");
+        const bool entryProbe = rejectProbe || scenario == QStringLiteral("entry-probe");
+        const bool sourceEntry = entryProbe || scenario == QStringLiteral("source-entry");
+        if (packageTrace || sourceEntry || manualControls || scenario == QStringLiteral("bundled-start") || scenario == QStringLiteral("entry-failure")
                 || scenario == QStringLiteral("entry-deferred") || scenario == QStringLiteral("entry-null-method")) {
+            if (sourceEntry) {
+                window.scriptEditor_->setPlainText(QStringLiteral("BEGIN\n APP.PKG.SET_CONTEXT(42);\nEND;"));
+                window.resize(1000, 700);
+                window.show();
+            }
+            if (manualControls)
+                window.scriptEditor_->setPlainText(QStringLiteral("BEGIN\n DBMS_OUTPUT.PUT_LINE('value_');\nEND;"));
             QTemporaryDir directory;
             QDir(directory.path()).mkdir(QStringLiteral("debugger"));
             const QString bundled = directory.filePath(QStringLiteral("debugger/dmdbg.exe"));
@@ -2758,6 +2873,8 @@ public:
             window.dmdbgPath_ = QCoreApplication::applicationFilePath();
             window.profile_.user = QStringLiteral("fixture");
             window.profile_.host = QStringLiteral("localhost");
+            if (manualControls)
+                window.watches_.insert(QStringLiteral("NEXT"), QStringLiteral("待求值"));
             window.updateActions();
             check(window.runDebug_->isEnabled(), "DEBUG_START_ENABLED_WITHOUT_MANUAL_CONNECT");
             const QString original = window.scriptText();
@@ -2766,16 +2883,164 @@ public:
             environment.insert(QStringLiteral("REID_DMDBG_UI_FAKE_MODE"), scenario);
             adapter->process_->setProcessEnvironment(environment);
             int credentialRequests = 0;
-            bool paused = false, rejected = false, normalStop = false, failed = false;
+            int steps = 0;
+            bool reached = false;
             QEventLoop loop;
+            if (packageTrace) {
+                window.setPackageBreakpointLookup([](const DmdbgFrameInfo& frame, int& sourceLine) {
+                    sourceLine = frame.line;
+                    return frame.schema == QStringLiteral("APP") && frame.method == QStringLiteral("PKG.CHECK_ROW")
+                            && sourceLine == 3690 ? TestDocumentWidget::PackageBreakpoint::Hit
+                                                  : TestDocumentWidget::PackageBreakpoint::Pending;
+                });
+                QObject::connect(&window, &TestDocumentWidget::packageBreakpointReached,
+                    &loop, [&](const QString& schema, const QString& name, int line) {
+                        reached = schema == QStringLiteral("APP") && name == QStringLiteral("PKG") && line == 3690;
+                    });
+            }
+            bool paused = false, rejected = false, normalStop = false, failed = false;
+            bool targetRan = false;
+            const QStringList manualCommands{QStringLiteral("NEXT"), QStringLiteral("S"),
+                QStringLiteral("FINISH"), QStringLiteral("CONTINUE")};
+            const QList<QPushButton*> manualButtons{window.stepOver_, window.stepInto_,
+                window.stepOut_, window.continueDebug_};
+            int requestedActions = 0;
+            int completedActions = 0;
+            int entryDeletes = 0;
+            bool requestedBreakpointList = false;
+            bool firstStepQueued = false;
+            bool prematureWatch = false;
+            if (manualControls) {
+                QObject::connect(adapter, &DmdbgProcessAdapter::stateChanged, &loop,
+                    [&](DmdbgProcessState state, const QString&) {
+                        if (state != DmdbgProcessState::WaitingResponse) return;
+                        if (adapter->pendingCommand_ == QStringLiteral("INFO B"))
+                            requestedBreakpointList = true;
+                        if (adapter->pendingCommand_ == QStringLiteral("P") && completedActions == 0)
+                            prematureWatch = true;
+                        if (adapter->pendingCommand_ != QStringLiteral("BT") || requestedActions != 0
+                                || !targetRan || firstStepQueued) return;
+                        QTimer::singleShot(0, &loop, [&] {
+                            if (adapter->pendingCommand_ != QStringLiteral("BT") || requestedActions != 0) return;
+                            const bool enabled = window.dmdbgPaused_ && window.stepOver_->isEnabled();
+                            check(enabled, "DEBUG_CAN_QUEUE_USER_STEP_DURING_STACK_REFRESH");
+                            if (!enabled) { adapter->stop(); return; }
+                            firstStepQueued = true;
+                            ++requestedActions;
+                            window.stepOver_->click();
+                            check(adapter->pendingCommand_ == QStringLiteral("BT"),
+                                "DEBUG_QUEUED_STEP_DOES_NOT_OVERLAP_STACK_COMMAND");
+                            check(window.stepOver_->property("queuedAction").toBool()
+                                    && !window.stepOver_->isEnabled()
+                                    && window.debugStatus_->text().contains(
+                                        QStringLiteral("已排队「%1」").arg(window.stepOver_->text())),
+                                "DEBUG_QUEUED_STEP_HAS_DISTINCT_BUTTON_AND_STATUS");
+                        });
+                    });
+            }
+            if (entryProbe) {
+                QObject::connect(adapter->process_, &QProcess::readyRead, &loop, [&] {
+                    if (adapter->pendingCommand_ == QStringLiteral("B") && !adapter->breakpointWaitNotified_
+                            && adapter->buffer_.contains("Breakpoint 1 at @dbg_main")) {
+                        adapter->handleTimeout();
+                    }
+                });
+            }
             const auto credentials = QObject::connect(&window, &TestDocumentWidget::dmdbgCredentialRequested,
                 &loop, [&]() { ++credentialRequests; window.startDmdbg(QByteArrayLiteral("fixture")); });
             const auto completed = QObject::connect(adapter, &DmdbgProcessAdapter::commandCompleted,
                 &loop, [&](const QString& command, const QString&) {
+                    if (command == QStringLiteral("RUN") && window.dmdbgConfigured_) targetRan = true;
+                    if (manualControls && command == QStringLiteral("D")) ++entryDeletes;
+                    if (rejectProbe && command == QStringLiteral("INFO B")) {
+                        rejected = !targetRan && !window.pendingDebugRun_ && !window.dmdbgPaused_
+                            && adapter->pendingCommand_ != QStringLiteral("RUN")
+                            && window.messages_->toPlainText().contains(QStringLiteral("未确认入口断点"));
+                        adapter->stop();
+                        return;
+                    }
+                    if ((packageTrace || sourceEntry) && command == QStringLiteral("S")) ++steps;
+                    if (manualControls && manualCommands.contains(command)) {
+                        const bool expected = completedActions < requestedActions
+                            && command == manualCommands.at(completedActions);
+                        check(expected, "DEBUG_ONLY_EXPLICIT_MANUAL_COMMANDS_ARE_SENT");
+                        if (!expected) { adapter->stop(); return; }
+                        ++completedActions;
+                        if (command == QStringLiteral("CONTINUE")) {
+                            check(adapter->runtimeState() == DmdbgRuntimeState::Finished && !window.dmdbgPaused_,
+                                "DEBUG_MANUAL_CONTINUE_ENDS_DESPITE_OUTPUT_RESEMBLING_PAUSE");
+                            check(window.stopDebug_->property("debugFinishPending").toBool()
+                                    && window.finishDebugFromMessages_->isVisible(),
+                                "DEBUG_FINISHED_HIGHLIGHTS_SESSION_END_ACTION");
+                            QToolBar sourceToolbar;
+                            window.populateSourceDebugToolbar(&sourceToolbar);
+                            const auto sourceButtons = sourceToolbar.findChildren<QPushButton*>(
+                                QString(), Qt::FindDirectChildrenOnly);
+                            check(sourceButtons.size() == 6
+                                    && sourceButtons.constLast()->text() == window.stopDebug_->text()
+                                    && sourceButtons.constLast()->property("role") == window.stopDebug_->property("role")
+                                    && sourceButtons.constLast()->property("debugFinishPending").toBool(),
+                                "DEBUG_SOURCE_TOOLBAR_MATCHES_TEST_FINISH_BUTTON");
+                            adapter->stop();
+                            return;
+                        }
+                    }
                     if (command == QStringLiteral("BT")) {
-                        paused = window.dmdbgPaused_ && window.stackTable_->rowCount() == 1
+                        if (packageTrace && !reached) {
+                            if (!window.tracingPackage_) window.continueDebug_->click();
+                            return;
+                        }
+                        if (manualControls) {
+                            if (firstStepQueued && requestedActions == 1 && completedActions == 0) {
+                                paused = window.dmdbgPaused_ || adapter->pendingCommand_ == QStringLiteral("NEXT");
+                                check(window.stackTable_->rowCount() == 1 && window.entryBreakpointNumber_ == 0
+                                        && adapter->pendingCommand_ == QStringLiteral("NEXT") && !prematureWatch,
+                                    "DEBUG_PUT_LINE_PAUSE_PRIORITIZES_QUEUED_STEP_OVER_WATCH");
+                                window.watches_.clear();
+                                return;
+                            }
+                            const bool enabled = window.dmdbgPaused_ && adapter->isReady()
+                                && std::all_of(manualButtons.cbegin(), manualButtons.cend(),
+                                    [](const QPushButton* button) { return button->isEnabled(); });
+                            check(enabled, "DEBUG_MANUAL_PAUSE_ENABLES_ALL_FOUR_COMMANDS");
+                            check(window.debugStatus_->property("statusKind").toString() == QStringLiteral("success")
+                                    && window.continueDebug_->property("role").toString() == QStringLiteral("primary")
+                                    && window.stepInto_->property("role").toString() == QStringLiteral("secondary"),
+                                "DEBUG_READY_PAUSE_HAS_DISTINCT_ENABLED_ACTIONS");
+                            if (!enabled || requestedActions >= manualButtons.size()
+                                    || completedActions != requestedActions) {
+                                adapter->stop();
+                                return;
+                            }
+                            if (requestedActions == 0) {
+                                paused = true;
+                                check(window.stackTable_->rowCount() == 1 && window.entryBreakpointNumber_ == 0,
+                                    "DEBUG_PUT_LINE_PAUSES_BEFORE_ANY_AUTOMATIC_STEP");
+                            }
+                            manualButtons.at(requestedActions++)->click();
+                            return;
+                        }
+                        if (sourceEntry && steps == 0) {
+                            check(window.dmdbgPaused_ && window.stepInto_->isEnabled()
+                                    && window.stackTable_->rowCount() == 1,
+                                "DEBUG_USER_ROUTINE_ENTRY_WAITS_FOR_STEP_INTO");
+                            window.stepInto_->click();
+                            return;
+                        }
+                        paused = window.dmdbgPaused_ && window.stackTable_->rowCount() == (sourceEntry ? 2 : 1)
                             && window.entryBreakpointNumber_ == 0 && !window.pendingDebugRun_
                             && window.stepInto_->isEnabled() && window.stepOver_->isEnabled();
+                        if (sourceEntry) {
+                            check(steps == 1 && window.debugSourcePane_->isVisible()
+                                    && window.debugSourceText_->toPlainText() == QStringLiteral("NULL;")
+                                    && window.stackTable_->item(0, 2)
+                                    && window.stackTable_->item(0, 2)->text() == QStringLiteral("PKG.SET_CONTEXT")
+                                    && window.stackTable_->item(1, 2)
+                                    && window.stackTable_->item(1, 2)->text() == QStringLiteral("@dbg_main")
+                                    && window.resultTabs_->currentWidget() == window.debugTabs_->parentWidget()
+                                    && window.debugTabs_->currentIndex() == 0,
+                                "DEBUG_ENTER_MANUAL_CALL_WITH_SOURCE_AND_FULL_STACK");
+                        }
                         adapter->stop();
                     }
                 });
@@ -2798,8 +3063,33 @@ public:
             QObject::disconnect(credentials); QObject::disconnect(completed); QObject::disconnect(rejection);
             QObject::disconnect(failure); QObject::disconnect(stopped);
             check(credentialRequests == 1 && normalStop && !failed && window.scriptText() == original
-                    && (scenario == QStringLiteral("entry-failure") ? rejected && !paused : paused),
+                    && ((rejectProbe || scenario == QStringLiteral("entry-failure")) ? rejected && !paused : paused),
                 "DEBUG_ONE_CLICK_ENTRY_OR_SAFE_REJECTION");
+            if (entryProbe) check(window.messages_->toPlainText().contains(QStringLiteral("INFO B 只读核对")),
+                "DEBUG_MISSING_BREAKPOINT_PROMPT_USES_READ_ONLY_VERIFICATION");
+            if (packageTrace) check(reached && steps == 2, "DEBUG_CONTINUE_STOPS_AT_MATCHING_PACKAGE_LINE");
+            if (manualControls) {
+                check(entryDeletes == 1 && !requestedBreakpointList,
+                    "DEBUG_TEMPORARY_ENTRY_DELETE_DOES_NOT_REQUEST_BREAKPOINT_LIST");
+                check(firstStepQueued && completedActions == manualCommands.size(),
+                    "DEBUG_ALL_FOUR_MANUAL_COMMANDS_COMPLETE");
+            }
+        } else if (scenario == QStringLiteral("breakpoint-prompt-timeout")) {
+            adapter->state_ = DmdbgProcessState::WaitingResponse;
+            adapter->runtimeState_ = adapter->previousRuntimeState_ = DmdbgRuntimeState::Waiting;
+            adapter->pendingCommand_ = QStringLiteral("B");
+            adapter->buffer_ = QByteArrayLiteral("Breakpoint 1 at @dbg_main, line 2");
+            window.pendingDebugRun_ = window.pendingEntryBreakpoint_ = true;
+            adapter->handleTimeout();
+            check(adapter->state() == DmdbgProcessState::WaitingResponse && adapter->timeout_->isActive()
+                    && window.stopDebug_->isEnabled()
+                    && window.debugStatus_->text().contains(QStringLiteral("提示符")),
+                "DEBUG_BREAKPOINT_PARTIAL_REPLY_STAYS_STOPPABLE");
+            adapter->handleTimeout();
+            check(adapter->state() == DmdbgProcessState::Stopped && !window.pendingDebugRun_
+                    && !window.pendingEntryBreakpoint_ && !window.dmdbgPaused_
+                    && window.messages_->toPlainText().contains(QStringLiteral("本次目标程序未启动")),
+                "DEBUG_MISSING_BREAKPOINT_PROMPT_NEVER_RUNS_TARGET");
         } else if (scenario == QStringLiteral("entry-unconfirmed")) {
             window.pendingDebugRun_ = window.pendingEntryBreakpoint_ = true;
             window.deferredEntryBreakpoint_ = false;
@@ -2808,6 +3098,47 @@ public:
                     && adapter->pendingCommand_.isEmpty()
                     && window.messages_->toPlainText().contains(QStringLiteral("未执行用户程序")),
                 "DEBUG_UNCONFIRMED_ENTRY_NEVER_RUNS");
+        } else if (scenario == QStringLiteral("entry-probe-incomplete")) {
+            adapter->state_ = DmdbgProcessState::WaitingResponse;
+            adapter->runtimeState_ = adapter->previousRuntimeState_ = DmdbgRuntimeState::Waiting;
+            adapter->pendingCommand_ = QStringLiteral("B");
+            adapter->buffer_ = QByteArrayLiteral("Breakpoint 1 at @dbg_main, line: 2\n");
+            adapter->breakpointWaitNotified_ = true;
+            adapter->breakpointProbeOffset_ = adapter->buffer_.size();
+            adapter->buffer_ += "Num Schema Package Method What\n1 NULL NULL @dbg_main line 2@{NULL;}\n";
+            window.pendingDebugRun_ = window.pendingEntryBreakpoint_ = true;
+            int completions = 0;
+            QObject::connect(adapter, &DmdbgProcessAdapter::commandCompleted, &window,
+                [&](const QString&, const QString&) { ++completions; });
+            adapter->handleTimeout();
+            check(completions == 0 && adapter->state() == DmdbgProcessState::Stopped
+                    && !window.pendingDebugRun_ && !window.dmdbgPaused_,
+                "DEBUG_UNFRAMED_INFO_B_NEVER_COMPLETES_BREAKPOINT_OR_STARTS_RUN");
+        } else if (scenario == QStringLiteral("execution-wait-notice")) {
+            adapter->state_ = DmdbgProcessState::WaitingResponse;
+            adapter->runtimeState_ = DmdbgRuntimeState::Running;
+            adapter->pendingCommand_ = QStringLiteral("RUN");
+            adapter->commandElapsed_.start();
+            adapter->responseBytes_ = 7;
+            adapter->handleTimeout();
+            check(adapter->state() == DmdbgProcessState::WaitingResponse
+                    && adapter->runtimeState() == DmdbgRuntimeState::Running
+                    && adapter->pendingCommand_ == QStringLiteral("RUN")
+                    && window.stopDebug_->isEnabled() && !window.stepOver_->isEnabled()
+                    && window.messages_->toPlainText().contains(QStringLiteral("仍在等待 dmdbg RUN 回执")),
+                "DEBUG_SLOW_EXECUTION_RETAINS_PENDING_COMMAND_AND_STOP");
+            adapter->runtimeState_ = adapter->previousRuntimeState_ = DmdbgRuntimeState::Debugging;
+            window.dmdbgPaused_ = true;
+            for (const QString& command : {QStringLiteral("D"), QStringLiteral("INFO B")}) {
+                adapter->pendingCommand_ = command;
+                adapter->handleTimeout();
+                check(adapter->state() == DmdbgProcessState::WaitingResponse
+                        && adapter->runtimeState() == DmdbgRuntimeState::Debugging
+                        && adapter->pendingCommand_ == command && window.stopDebug_->isEnabled()
+                        && window.messages_->toPlainText().contains(
+                            QStringLiteral("仍在等待 dmdbg %1 回执").arg(command)),
+                    "DEBUG_SLOW_BREAKPOINT_COMMAND_PRESERVES_CONFIRMED_PAUSE");
+            }
         } else if (scenario == QStringLiteral("navigation")) {
             window.scriptEditor_->setPlainText(QStringLiteral("BEGIN SYS.DBMS_XMLDOM.NEWDOCUMENT(); END;"));
             QTextCursor cursor = window.scriptEditor_->textCursor();
@@ -2859,6 +3190,39 @@ public:
                 "DEBUG_ORDINARY_EXECUTION_EXCLUDES_DEBUG");
             window.busy_ = false;
         } else if (scenario == QStringLiteral("breakpoints")) {
+            window.scriptEditor_->setPlainText(QStringLiteral("BEGIN\n NULL;\nEND;"));
+            auto contextAction = [&](const QString& label) {
+                QMenu menu;
+                window.scriptEditor_->contextMenuAboutToShow(&menu, 7);
+                for (auto* action : menu.actions()) {
+                    if (action->text() == label && action->isEnabled()) {
+                        action->trigger();
+                        return true;
+                    }
+                }
+                return false;
+            };
+            check(contextAction(QStringLiteral("添加断点")) && window.breakpoints_.contains(2),
+                "DEBUG_CONTEXT_ADD_CLICKED_LINE");
+            auto* breakpointState = window.breakpointTable_->item(0, 0);
+            if (breakpointState) breakpointState->setCheckState(Qt::Unchecked);
+            check(window.disabledBreakpointLines_.contains(2) && !window.breakpoints_.contains(2),
+                "DEBUG_UNCHECKED_BREAKPOINT_RETAINED_LOCALLY");
+            breakpointState = window.breakpointTable_->item(0, 0);
+            if (breakpointState) breakpointState->setCheckState(Qt::Checked);
+            check(window.breakpoints_.contains(2) && !window.disabledBreakpointLines_.contains(2),
+                "DEBUG_RECHECKED_BREAKPOINT_ACTIVE");
+            check(contextAction(QStringLiteral("移除断点")) && !window.breakpoints_.contains(2),
+                "DEBUG_CONTEXT_REMOVE_CLICKED_LINE");
+            window.breakpoints_.insert(1, 0);
+            window.breakpoints_.insert(2, 0);
+            window.pendingBreakpointLines_.append(1);
+            window.appendDmdbgResponse(QStringLiteral("INFO B"),
+                QStringLiteral("7 NULL NULL @dbg_main line: 2@{NULL;}\nDBG>"));
+            check(window.breakpoints_.size() == 1 && window.breakpoints_.value(2) == 7
+                    && window.pendingBreakpointLines_.isEmpty(),
+                "DEBUG_BEGIN_AND_EXECUTABLE_LINE_SHARE_CONFIRMED_BREAKPOINT");
+            window.breakpoints_.clear();
             ProgramTarget target;
             target.schema = QStringLiteral("APP");
             target.routineName = QStringLiteral("P");
@@ -2884,7 +3248,7 @@ public:
                 QStringLiteral("2 OTHER NULL NESTED line: 20\nDBG>"));
             check(!window.breakpoints_.contains(20)
                     && window.messages_->toPlainText().contains(QStringLiteral("对象归属未确认"))
-                    && window.messages_->toPlainText().contains(QStringLiteral("结束调试")),
+                    && window.messages_->toPlainText().contains(QStringLiteral("“结束”")),
                 "DEBUG_UNKNOWN_REMOTE_BREAKPOINT_REQUIRES_SAFE_STOP");
             window.breakpoints_.insert(8, 0);
             window.pendingBreakpointLines_.append(8);
@@ -3130,6 +3494,24 @@ public:
         return passed;
     }
 
+    static bool routineCallPresentation(TestDocumentWidget& window) {
+        TestExecutionResult result;
+        result.errorFrames.append(RuntimeErrorFrame{});
+        result.routineCallStatus = QStringLiteral("执行号 42");
+        const QString method = QStringLiteral("TEST_SCHEMA.TEST_PKG.RUN_TASK");
+        result.routineCalls.append(TestRoutineCall{QStringLiteral("1"), QStringLiteral("$$STUB"),
+            method, QStringLiteral("8"), QStringLiteral("2"), QStringLiteral("3")});
+        window.applyResult(result);
+        const bool displayed = window.resultTabs_->currentWidget() == window.errors_
+            && window.routineCallStatus_->text() == result.routineCallStatus
+            && window.routineCalls_->rowCount() == 1
+            && window.routineCalls_->item(0, 1)->text() == QStringLiteral("测试脚本")
+            && window.routineCalls_->item(0, 2)->data(Qt::UserRole).toStringList().size() == 3
+            && window.routineCalls_->item(0, 4)->text() == QStringLiteral("2");
+        window.showRoutineCalls({});
+        return displayed && window.routineCalls_->rowCount() == 0;
+    }
+
     static bool parameterLock(TestDocumentWidget& window) {
         if (!window.arguments_ || window.arguments_->rowCount() == 0) return false;
         auto* value = qobject_cast<QLineEdit*>(window.arguments_->cellWidget(0, 3));
@@ -3245,13 +3627,24 @@ StartupSplash* createSplash() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    // Disable Qt PCRE2 JIT stacks before any QRegularExpression runs: on
+    // Windows ARM64 x64 emulation with MinGW Qt 6.8, pcre2_jit_stack_free
+    // crashes (0xc0000005) when worker threads exit.
+    if (!qEnvironmentVariableIsSet("QT_ENABLE_REGEXP_JIT")) {
+        qputenv("QT_ENABLE_REGEXP_JIT", "0");
+    }
     if (qEnvironmentVariableIsSet("REID_DMDBG_UI_FAKE")) {
         QTextStream input(stdin);
         QTextStream output(stdout);
         const QString fixtureMode = qEnvironmentVariable("REID_DMDBG_UI_FAKE_MODE");
+        const bool rejectProbe = fixtureMode == QStringLiteral("entry-probe-mismatch");
+        const bool entryProbe = rejectProbe || fixtureMode == QStringLiteral("entry-probe");
+        const bool sourceEntry = entryProbe || fixtureMode == QStringLiteral("source-entry");
+        const bool manualControls = fixtureMode == QStringLiteral("manual-entry-controls");
         bool configuringOutput = false;
         bool outputEnabled = false;
         bool entryBreakpoint = false;
+        int packageSteps = 0;
         output << "DBG>" << Qt::flush;
         while (!input.atEnd()) {
             const QString command = input.readLine();
@@ -3264,8 +3657,9 @@ int main(int argc, char* argv[]) {
                 output << "logged in\nDBG>" << Qt::flush;
             } else if (command == QStringLiteral("HELP")) {
                 output << "RUN execute\nKILL stop\nCONTINUE run\nNEXT step\nB breakpoint\nBT stack\nP variable\n";
-                if (fixtureMode == QStringLiteral("bundled-start") || fixtureMode == QStringLiteral("entry-failure")
-                        || fixtureMode == QStringLiteral("entry-deferred") || fixtureMode == QStringLiteral("entry-null-method"))
+                if (fixtureMode == QStringLiteral("package-line-trace") || fixtureMode == QStringLiteral("bundled-start") || fixtureMode == QStringLiteral("entry-failure")
+                        || fixtureMode == QStringLiteral("entry-deferred") || fixtureMode == QStringLiteral("entry-null-method")
+                        || sourceEntry || manualControls)
                     output << "S step into\nFINISH step out\n";
                 output << "DBG>" << Qt::flush;
             } else if (command == QStringLiteral("B 1")) {
@@ -3273,16 +3667,29 @@ int main(int argc, char* argv[]) {
                 else if (fixtureMode == QStringLiteral("entry-deferred")) {
                     entryBreakpoint = true;
                     output << "Breakpoint make on future load method.\nDBG>" << Qt::flush;
+                } else if (entryProbe) {
+                    entryBreakpoint = true;
+                    output << "Breakpoint 1 at @dbg_main, line 2\n" << Qt::flush;
+                } else {
+                    entryBreakpoint = true;
+                    output << "Breakpoint 1 at @dbg_main, line 2\nDBG>" << Qt::flush;
                 }
-                else { entryBreakpoint = true; output << "Breakpoint 1 at @dbg_main, line 2\nDBG>" << Qt::flush; }
             } else if (command == QStringLiteral("INFO B")) {
-                if (fixtureMode == QStringLiteral("entry-deferred")) output << "DBG>" << Qt::flush;
+                if (manualControls && !entryBreakpoint) continue;
+                if (entryProbe && entryBreakpoint) {
+                    output << "DBG>" << Qt::flush;
+                    QThread::msleep(50);
+                    output << "\nNum Schema Package Method What\n"
+                           << (rejectProbe ? "1 APP OTHER METHOD line 2@{NULL;}\n"
+                                           : "1 NULL NULL @dbg_main line 2@{NULL;}\n")
+                           << "DBG>" << Qt::flush;
+                } else if (fixtureMode == QStringLiteral("entry-deferred")) output << "DBG>" << Qt::flush;
                 else if (entryBreakpoint && fixtureMode == QStringLiteral("entry-null-method"))
                     output << "1 fixture NULL NULL line 2@{NULL;}\nDBG>" << Qt::flush;
                 else output << (entryBreakpoint ? "1 NULL NULL @dbg_main line 2@{NULL;}\nDBG>" : "DBG>") << Qt::flush;
             } else if (command == QStringLiteral("D 1")) {
                 entryBreakpoint = false;
-                output << "deleted\nDBG>" << Qt::flush;
+                output << (manualControls ? "DBG>" : "deleted\nDBG>") << Qt::flush;
             } else if (command.startsWith(QStringLiteral("SQL "))) {
                 configuringOutput = command == QStringLiteral("SQL ") + DpiSession::scriptOutputControlSql(true);
                 if (command.contains(QStringLiteral("BEGIN"))) {
@@ -3300,11 +3707,35 @@ int main(int argc, char* argv[]) {
                 } else if (fixtureMode == QStringLiteral("output") || fixtureMode == QStringLiteral("output-failure")) {
                     output << (outputEnabled ? "aaaa\nexecution finished\nDBG>"
                                              : "error: output was not enabled in this session\nDBG>") << Qt::flush;
+                } else if (manualControls) {
+                    output << "Breakpoint 1,  line: 2@{DBMS_OUTPUT.PUT_LINE('value_');} DBG" << Qt::flush;
+                    QThread::msleep(40);
+                    output << ">" << Qt::flush;
+                } else if (sourceEntry) {
+                    output << "Breakpoint 1, @dbg_main line: 2@{APP.PKG.SET_CONTEXT(42);}DBG>" << Qt::flush;
                 } else {
                     output << "@dbg_main line: 2\nDBG>" << Qt::flush;
                 }
+            } else if (manualControls && command == QStringLiteral("CONTINUE")) {
+                output << "line: 4\nError: example output\n0 rows affected\nDBG>" << Qt::flush;
+            } else if (manualControls && (command == QStringLiteral("NEXT")
+                    || command == QStringLiteral("S") || command == QStringLiteral("FINISH"))) {
+                output << "@dbg_main line: 3@{END;} DBG>" << Qt::flush;
+            } else if (command == QStringLiteral("S") && fixtureMode == QStringLiteral("package-line-trace")) {
+                ++packageSteps;
+                output << (packageSteps == 1 ? "line: 3690\nDBG>" : "APP.PKG.CHECK_ROW line: 3690 @{RETURN FALSE;}\nDBG>") << Qt::flush;
+            } else if (command == QStringLiteral("S") && sourceEntry
+                    && !entryBreakpoint) {
+                ++packageSteps;
+                output << "APP.PKG.SET_CONTEXT line: 5@{NULL;}\nDBG>" << Qt::flush;
             } else if (command == QStringLiteral("BT")) {
-                output << "#0 @dbg_main line: 2\nDBG>" << Qt::flush;
+                if (manualControls) QThread::msleep(100);
+                if (sourceEntry && packageSteps == 1) {
+                    output << "#0 APP.PKG.SET_CONTEXT(42) line: 5@{NULL;}\n"
+                              "#1 @dbg_main line: 2@{APP.PKG.SET_CONTEXT(42);}\nDBG>" << Qt::flush;
+                } else if (packageSteps == 1) output << "#0 APP.OTHER.CHECK_ROW line: 3690\nDBG>" << Qt::flush;
+                else if (packageSteps == 2) output << "#0 APP.PKG.CHECK_ROW line: 3690 @{RETURN FALSE;}\nDBG>" << Qt::flush;
+                else output << "#0 @dbg_main line: 2\nDBG>" << Qt::flush;
             } else if (command == QStringLiteral("P FIRST")) {
                 output << "invalid command\nDBG>" << Qt::flush;
             } else if (command == QStringLiteral("P NEXT")) {
@@ -3353,7 +3784,20 @@ int main(int argc, char* argv[]) {
     const bool isolatedRun = std::any_of(arguments.cbegin(), arguments.cend(), [](const QString& arg) {
         return arg.startsWith(QStringLiteral("--self-test")) || arg.startsWith(QStringLiteral("--smoke-test"));
     });
+    std::unique_ptr<QTemporaryDir> isolatedSettings;
+    if (isolatedRun) {
+        isolatedSettings = std::make_unique<QTemporaryDir>();
+        if (!isolatedSettings->isValid()) return 1;
+        QStandardPaths::setTestModeEnabled(true);
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, isolatedSettings->path());
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, isolatedSettings->path());
+    }
     const bool migrateLegacyData = arguments.contains(QStringLiteral("--migrate-legacy-data"));
+    if (arguments.contains(QStringLiteral("--migration-include-history"))) {
+        qCritical("Migrating other legacy files is no longer supported; no migration was started.");
+        return 1;
+    }
     if (!isolatedRun) {
         QString pathError;
         if (!AppPaths::initialize(&pathError)) {
@@ -3371,7 +3815,6 @@ int main(int argc, char* argv[]) {
         LegacyMigrationProgressDialog progress(QStringLiteral("旧版数据迁移 - 小智达梦管理工具"));
         LegacyDataMigration::Request request;
         request.overwriteExisting = arguments.contains(QStringLiteral("--migration-overwrite"));
-        request.includeHistoricalFiles = arguments.contains(QStringLiteral("--migration-include-history"));
         const auto result = progress.run(request, [arguments](const LegacyDataMigration::Request& job) {
             if (job.progress) job.progress({QStringLiteral("等待原程序退出，尚未修改数据")});
             LegacyDataMigration::Result failed;
@@ -3458,6 +3901,9 @@ int main(int argc, char* argv[]) {
     if (arguments.contains(QStringLiteral("--self-test-ui-appearance-catalog"))) {
         return runUiAppearanceCatalog(application, qEnvironmentVariable("REID_UI_CAPTURE_DIR"));
     }
+    if (arguments.contains(QStringLiteral("--self-test-product-workflows"))) {
+        return runUiAppearanceCatalog(application, qEnvironmentVariable("REID_UI_CAPTURE_DIR"), true);
+    }
     if (arguments.contains(QStringLiteral("--self-test-community-showcase"))) {
         return runCommunityShowcase(application, qEnvironmentVariable("REID_UI_CAPTURE_DIR"));
     }
@@ -3515,6 +3961,8 @@ int main(int argc, char* argv[]) {
         arguments.contains(QStringLiteral("--self-test-settings-live-scale"));
     const int settingsLayoutArgument = arguments.indexOf(QStringLiteral("--self-test-settings-layout"));
     const bool settingsLayoutSelfTest = settingsLayoutArgument >= 0;
+    const bool applicationConnectionSwitchSelfTest =
+        arguments.contains(QStringLiteral("--self-test-application-connection-switch"));
     const bool applicationDisconnectSelfTest =
         arguments.contains(QStringLiteral("--self-test-application-disconnect"));
     const bool applicationRoleSwitchSelfTest =
@@ -3555,18 +4003,18 @@ int main(int argc, char* argv[]) {
     const bool smokeTest = communityEditionTest || layoutSmokeTest || navigationLayoutMigrationSmokeTest
         || emptyWorkspaceSmokeTest || workspaceHistorySelfTest || commandErrorLimitSelfTest || commandEditorHistorySelfTest || commandIncludeFileSelfTest
         || commandErrorInformationSelfTest || settingsDefaultsSelfTest || settingsLiveScaleSelfTest || settingsLayoutSelfTest || packageBodyDropSelfTest || objectEditorDropSelfTest
-        || resultFocusCleanupSelfTest || editorInputMethodSelfTest || snippetDockSelfTest || navigationViewsSelfTest || applicationDisconnectSelfTest || applicationRoleSwitchSelfTest
+        || resultFocusCleanupSelfTest || editorInputMethodSelfTest || snippetDockSelfTest || navigationViewsSelfTest || applicationDisconnectSelfTest || applicationConnectionSwitchSelfTest || applicationRoleSwitchSelfTest
         || databaseObjectMenuSelfTest
         || batchCloseSelfTest
         || debugUiSelfTest || testWindowRefreshSmokeTest || invalidTestTargetsSmokeTest
         || testReconnectArgumentsSelfTest || erpWorkbenchSmokeTest || lobbyPreviewWorkbenchTest || lobbyPageDesignerTest || lobbyPageGroupsTest || lobbyStableDragTest || lobbyColorsTest || lobbyWindowsTest || lobbyPageRefreshTest || lobbySeparatorsTest || lobbyReadonlyTest || lobbyElementTypeIconsTest || commandSourceNavigationSmokeTest
         || findReplaceSmokeTest;
     QScopedPointer<QTemporaryDir> snippetDockSettings;
-    if (objectEditorDropSelfTest || communityEditionTest || workspaceHistorySelfTest || snippetDockSelfTest || navigationViewsSelfTest || applicationDisconnectSelfTest || applicationRoleSwitchSelfTest || lobbyPageGroupsTest || lobbyStableDragTest || lobbyColorsTest || lobbyWindowsTest || lobbyPageRefreshTest || lobbySeparatorsTest || lobbyReadonlyTest || lobbyElementTypeIconsTest) {
+    if (objectEditorDropSelfTest || communityEditionTest || workspaceHistorySelfTest || snippetDockSelfTest || navigationViewsSelfTest || applicationDisconnectSelfTest || applicationConnectionSwitchSelfTest || applicationRoleSwitchSelfTest || lobbyPageGroupsTest || lobbyStableDragTest || lobbyColorsTest || lobbyWindowsTest || lobbyPageRefreshTest || lobbySeparatorsTest || lobbyReadonlyTest || lobbyElementTypeIconsTest) {
         snippetDockSettings.reset(new QTemporaryDir);
         if (!snippetDockSettings->isValid()) return 1;
         QStandardPaths::setTestModeEnabled(true);
-        QCoreApplication::setApplicationName(objectEditorDropSelfTest ? QStringLiteral("ObjectEditorDropTest") : workspaceHistorySelfTest ? QStringLiteral("WorkspaceHistoryTest") : lobbyPageGroupsTest || lobbyStableDragTest || lobbyColorsTest || lobbyWindowsTest || lobbyPageRefreshTest || lobbySeparatorsTest || lobbyReadonlyTest || lobbyElementTypeIconsTest ? QStringLiteral("LobbyUiTest") : applicationDisconnectSelfTest
+        QCoreApplication::setApplicationName(objectEditorDropSelfTest ? QStringLiteral("ObjectEditorDropTest") : workspaceHistorySelfTest ? QStringLiteral("WorkspaceHistoryTest") : lobbyPageGroupsTest || lobbyStableDragTest || lobbyColorsTest || lobbyWindowsTest || lobbyPageRefreshTest || lobbySeparatorsTest || lobbyReadonlyTest || lobbyElementTypeIconsTest ? QStringLiteral("LobbyUiTest") : applicationDisconnectSelfTest || applicationConnectionSwitchSelfTest
             ? QStringLiteral("ApplicationDisconnectTest") : applicationRoleSwitchSelfTest
             ? QStringLiteral("ApplicationRoleSwitchTest") : QStringLiteral("SnippetDockTest"));
         QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -3679,7 +4127,7 @@ int main(int argc, char* argv[]) {
                 const QRect filtersRect(filters->mapTo(&document, QPoint()), filters->size());
                 passed = passed && summary->isVisible() && filters->isVisible()
                     && document.rect().contains(summaryRect)
-                    && summaryRect.bottom() < filtersRect.top()
+                    && filtersRect.bottom() < summaryRect.top()
                     && summary->height() >= summary->fontMetrics().height()
                     && table->viewport()->height() >= 200;
             }
@@ -3692,6 +4140,7 @@ int main(int argc, char* argv[]) {
             passed = passed && table->isRowHidden(0);
             reset->trigger();
             passed = passed && ip->text().isEmpty() && !table->isRowHidden(0);
+            passed = passed && DbaWorkbenchTestAccess::sessionMultiSelectScenario(document);
         }
         QTextStream(stdout) << (passed ? "SESSION_MANAGER_UI=PASS\n"
                                       : "SESSION_MANAGER_UI=FAIL layout or filter reset\n");
@@ -3920,16 +4369,21 @@ int main(int argc, char* argv[]) {
                 auto* dbms = test->findChild<QPlainTextEdit*>(QStringLiteral("testDbmsOutput"));
                 auto* dbmsPane = test->findChild<QWidget*>(QStringLiteral("testDbmsOutputPane"));
                 auto* debugPage = test->findChild<QWidget*>(QStringLiteral("testDebugPage"));
-                bool presentation = tabs != nullptr && tabs->count() == 5
+                auto* debugSource = test->findChild<QWidget*>(QStringLiteral("testDebugSourcePane"));
+                auto* callsPage = test->findChild<QWidget*>(QStringLiteral("testRoutineCallPage"));
+                bool presentation = tabs != nullptr && tabs->count() == 6
                     && tabs->tabText(0) == QStringLiteral("参数")
                     && tabs->tabText(1) == QStringLiteral("消息")
                     && tabs->tabText(2) == QStringLiteral("输出")
                     && tabs->tabText(3) == QStringLiteral("错误堆栈")
-                    && tabs->tabText(4) == QStringLiteral("调试")
+                    && tabs->tabText(4) == QStringLiteral("调用链路")
+                    && callsPage != nullptr && tabs->widget(4) == callsPage
+                    && tabs->tabText(5) == QStringLiteral("调试")
                     && parameters != nullptr && outputs != nullptr && parameters->isAncestorOf(outputs)
                     && messagesPage != nullptr && dbms != nullptr && !messagesPage->isAncestorOf(dbms)
                     && dbmsPane != nullptr && tabs->widget(2) == dbmsPane && dbmsPane->isAncestorOf(dbms)
                     && debugPage != nullptr && debugPage->findChildren<QToolBar*>().size() == 1
+                    && debugSource != nullptr && debugSource->isHidden()
                     && test->findChild<QToolButton*>(QStringLiteral("testDebugSettings")) == nullptr
                     && test->findChild<QAction*>(QStringLiteral("testDebugExternalExecutableAction")) == nullptr;
                 if (presentation) {
@@ -3940,7 +4394,7 @@ int main(int argc, char* argv[]) {
                     presentation = presentation && !dbmsPane->isHidden()
                         && !dbms->placeholderText().isEmpty();
                     const QJsonObject saved = QJsonDocument::fromJson(test->workspaceState()).object();
-                    const QList<int> migrated{0, 0, 2, 3, 1, 4};
+                    const QList<int> migrated{0, 0, 2, 3, 1, 5};
                     for (int oldPage = 0; oldPage < migrated.size(); ++oldPage) {
                         QJsonObject legacy = saved;
                         legacy.remove(QStringLiteral("resultTabId"));
@@ -3957,7 +4411,8 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 const bool parameterLock = TestDocumentWidgetTestAccess::parameterLock(*test);
-                const bool passed = stable && presentation && parameterLock;
+                const bool routineCalls = TestDocumentWidgetTestAccess::routineCallPresentation(*test);
+                const bool passed = stable && presentation && parameterLock && routineCalls;
                 QTextStream stream(passed ? stdout : stderr);
                 stream << (passed ? "TEST_WINDOW_REFRESH_QT_SELF_TEST=PASS\n"
                                   : "TEST_WINDOW_REFRESH_QT_SELF_TEST=FAIL ")
@@ -3968,6 +4423,7 @@ int main(int argc, char* argv[]) {
                                             ? -1 : argumentsTable->rowCount())
                                         .arg(test->isModified()));
                 if (!presentation) stream << "Test tabs, debugger layout or saved-tab migration failed.\n";
+                if (!routineCalls) stream << "Test routine calls, error tab priority or result clearing failed.\n";
                 if (!parameterLock) stream << "Test execution parameter lock/restore changed the invocation or permitted edits.\n";
                 stream.flush();
                 delete statusNotifications;
@@ -4049,6 +4505,13 @@ int main(int argc, char* argv[]) {
     if (applicationRoleSwitchSelfTest) {
         QTimer::singleShot(0, &application, [&window]() {
             QCoreApplication::exit(window.selfTestApplicationRoleSwitch() ? 0 : 1);
+        });
+        return application.exec();
+    }
+
+    if (applicationConnectionSwitchSelfTest) {
+        QTimer::singleShot(0, &application, [&window]() {
+            QCoreApplication::exit(window.selfTestApplicationConnectionSwitch() ? 0 : 1);
         });
         return application.exec();
     }

@@ -22,11 +22,15 @@ struct ResultEditContext {
     QVector<ColumnEditInfo> columns;
 };
 
+enum class BindDirection { In, Out, InOut };
+
 struct EditCellValue {
     QString text;
     bool isNull = false;
     QVariant value;
     int driverType = 0;
+    BindDirection direction = BindDirection::In;
+    QString parameterName;
 };
 
 struct RowChange {
@@ -41,6 +45,7 @@ struct RowChange {
     QVector<EditCellValue> values;
     QStringList keyColumns;
     QVector<EditCellValue> keyValues;
+    int importFileLine = 0;
 };
 
 Q_DECLARE_METATYPE(ResultEditContext)

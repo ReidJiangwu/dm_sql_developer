@@ -232,12 +232,21 @@ fn handle_definition_request(
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DocumentSymbolsParams {
+    text_document: document::TextDocumentIdentifier,
+    #[serde(default)]
+    reid_delta: bool,
+    reid_symbol_version: Option<i64>,
+}
+
 fn handle_document_symbol_request(
     connection: &Connection,
     documents: &DocumentStore,
     request: Request,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let params: FormattingParams = match serde_json::from_value(request.params) {
+    let params: DocumentSymbolsParams = match serde_json::from_value(request.params) {
         Ok(params) => params,
         Err(error) => {
             connection.sender.send(Message::Response(Response::new_err(
@@ -264,10 +273,12 @@ fn handle_document_symbol_request(
         )))?;
         return Ok(());
     }
-    connection.sender.send(Message::Response(Response::new_ok(
-        request.id,
-        serde_json::to_value(symbols::document_symbols(document))?,
-    )))?;
+    let result = if params.reid_delta {
+        symbols::symbol_update(document, params.reid_symbol_version)
+    } else {
+        serde_json::to_value(symbols::document_symbols(document))?
+    };
+    connection.sender.send(Message::Response(Response::new_ok(request.id, result)))?;
     Ok(())
 }
 

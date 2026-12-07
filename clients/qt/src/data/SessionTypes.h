@@ -32,6 +32,8 @@ enum class ExportFormat {
 struct SessionDiagnosticRecord {
     int code = 0;
     QString message;
+    qint64 row = 0;
+    int column = 0;
 };
 
 struct SessionError {
@@ -58,6 +60,10 @@ struct SessionError {
     bool connectionLost = false;
     QVector<SessionDiagnosticRecord> diagnostics;
     bool diagnosticsComplete = true;
+    int failedGridResult = -1;
+    int failedGridRow = -1;
+    bool gridSaveError = false;
+    bool gridRollbackUnconfirmed = false;
 };
 
 struct ResultColumn {

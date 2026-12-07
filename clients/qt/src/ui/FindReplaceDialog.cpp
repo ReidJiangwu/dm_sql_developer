@@ -1,4 +1,5 @@
 #include "FindReplaceDialog.h"
+#include "SqlEditor.h"
 
 #include <QAbstractItemModel>
 #include <QAbstractItemView>
@@ -15,6 +16,7 @@
 #include <QTableView>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextEdit>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <utility>
@@ -144,8 +146,17 @@ void FindReplaceDialog::showFor(QWidget* target, bool replaceMode) {
     if (target == nullptr) return;
     target_ = target;
     replaceMode_ = replaceMode;
-    if (auto* editor = qobject_cast<QPlainTextEdit*>(target_.data())) {
+    if (auto* sql = qobject_cast<SqlEditor*>(target_.data()); sql && sql->usesNativeEditor()) {
+        const auto [start, end] = sql->selectionRange();
+        const QString selected = sql->textRange(start, end);
+        if (!selected.isEmpty() && !selected.contains(QLatin1Char('\n'))) find_->setText(selected);
+    } else if (auto* editor = qobject_cast<QPlainTextEdit*>(target_.data())) {
         const QString selected = editor->textCursor().selectedText();
+        if (!selected.isEmpty() && !selected.contains(QChar::ParagraphSeparator)) {
+            find_->setText(selected);
+        }
+    } else if (auto* rich = qobject_cast<QTextEdit*>(target_.data())) {
+        const QString selected = rich->textCursor().selectedText();
         if (!selected.isEmpty() && !selected.contains(QChar::ParagraphSeparator)) {
             find_->setText(selected);
         }
@@ -204,8 +215,24 @@ void FindReplaceDialog::find(bool backward) {
         return;
     }
     bool found = false;
-    if (auto* editor = qobject_cast<QPlainTextEdit*>(target_.data())) {
+    if (auto* sql = qobject_cast<SqlEditor*>(target_.data()); sql && sql->usesNativeEditor()) {
+        const Qt::CaseSensitivity sensitivity = caseSensitive_->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        const QString source = sql->toPlainText();
+        const QString needle = find_->text();
+        const auto [start, end] = sql->selectionRange();
+        qsizetype match = backward ? (start > 0 ? source.lastIndexOf(needle, start - 1, sensitivity) : -1)
+                                   : source.indexOf(needle, end, sensitivity);
+        if (match < 0) match = backward ? source.lastIndexOf(needle, -1, sensitivity) : source.indexOf(needle, 0, sensitivity);
+        found = match >= 0;
+        if (found) {
+            sql->selectTextRange(match, match + needle.size(), true);
+            status_->setText(QStringLiteral("%1 / %2").arg(source.left(match).count(needle, sensitivity) + 1)
+                .arg(source.count(needle, sensitivity)));
+        }
+    } else if (auto* editor = qobject_cast<QPlainTextEdit*>(target_.data())) {
         found = findInText(editor, backward);
+    } else if (auto* rich = qobject_cast<QTextEdit*>(target_.data())) {
+        found = findInRichText(rich, backward);
     } else if (auto* view = qobject_cast<QAbstractItemView*>(target_.data())) {
         found = findInItems(view, backward);
     }
@@ -225,6 +252,28 @@ bool FindReplaceDialog::findInText(QPlainTextEdit* editor, bool backward) {
     if (cursor.isNull()) return false;
     editor->setTextCursor(cursor);
     editor->centerCursor();
+    const Qt::CaseSensitivity sensitivity = caseSensitive_->isChecked()
+        ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    const QString source = editor->toPlainText();
+    const int total = source.count(find_->text(), sensitivity);
+    const int current = source.left(cursor.selectionStart()).count(find_->text(), sensitivity) + 1;
+    status_->setText(QStringLiteral("%1 / %2").arg(current).arg(total));
+    return true;
+}
+
+bool FindReplaceDialog::findInRichText(QTextEdit* editor, bool backward) {
+    QTextDocument::FindFlags flags;
+    if (backward) flags |= QTextDocument::FindBackward;
+    if (caseSensitive_->isChecked()) flags |= QTextDocument::FindCaseSensitively;
+    QTextCursor cursor = editor->document()->find(find_->text(), editor->textCursor(), flags);
+    if (cursor.isNull()) {
+        QTextCursor wrap(editor->document());
+        wrap.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
+        cursor = editor->document()->find(find_->text(), wrap, flags);
+    }
+    if (cursor.isNull()) return false;
+    editor->setTextCursor(cursor);
+    editor->ensureCursorVisible();
     const Qt::CaseSensitivity sensitivity = caseSensitive_->isChecked()
         ? Qt::CaseSensitive : Qt::CaseInsensitive;
     const QString source = editor->toPlainText();
@@ -279,6 +328,19 @@ void FindReplaceDialog::replaceCurrent() {
     if (find_->text().isEmpty()) return;
     const Qt::CaseSensitivity sensitivity = caseSensitive_->isChecked()
         ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    if (auto* sql = qobject_cast<SqlEditor*>(editor); sql && sql->usesNativeEditor()) {
+        if (sql->isReadOnly()) return;
+        auto range = sql->selectionRange();
+        if (sql->textRange(range.first, range.second).compare(find_->text(), sensitivity) != 0) {
+            find(false);
+            range = sql->selectionRange();
+        }
+        if (sql->textRange(range.first, range.second).compare(find_->text(), sensitivity) == 0) {
+            sql->replaceTextRange(range.first, range.second, replacement_->text());
+            status_->setText(QStringLiteral("已替换当前匹配"));
+        }
+        return;
+    }
     if (editor != nullptr) {
         if (editor->isReadOnly()) return;
         QTextCursor cursor = editor->textCursor();
@@ -320,6 +382,17 @@ void FindReplaceDialog::replaceAll() {
     if (find_->text().isEmpty()) return;
     const Qt::CaseSensitivity sensitivity = caseSensitive_->isChecked()
         ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    if (auto* sql = qobject_cast<SqlEditor*>(editor); sql && sql->usesNativeEditor()) {
+        if (sql->isReadOnly()) return;
+        QString source = sql->toPlainText();
+        const int count = source.count(find_->text(), sensitivity);
+        if (count > 0) {
+            source.replace(find_->text(), replacement_->text(), sensitivity);
+            sql->replaceTextRange(0, sql->textLength(), source);
+        }
+        status_->setText(QStringLiteral("已替换 %1 处").arg(count));
+        return;
+    }
     if (editor != nullptr) {
         if (editor->isReadOnly()) return;
         QString text = editor->toPlainText();

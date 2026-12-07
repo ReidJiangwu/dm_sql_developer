@@ -21,6 +21,7 @@ class QToolButton;
 
 class UserEditorDocumentWidget final : public QWidget {
     Q_OBJECT
+    friend class UiAppearanceCatalogAccess;
 
 public:
     explicit UserEditorDocumentWidget(QString userName, QWidget* parent = nullptr);

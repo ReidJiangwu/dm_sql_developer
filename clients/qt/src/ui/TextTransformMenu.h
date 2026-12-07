@@ -142,8 +142,22 @@ inline bool apply(QWidget* editor, const Target& range, TextTransform::Style sty
     return true;
 }
 
+struct ConversionAction { const char* id; const char* label; TextTransform::Style style; };
+inline constexpr ConversionAction conversionActions[] = {
+        {"upper", "转为大写", TextTransform::Style::Upper},
+        {"lower", "转为小写", TextTransform::Style::Lower},
+        {"lowerCamel", "转为小驼峰（camelCase）", TextTransform::Style::LowerCamel},
+        {"upperCamel", "转为大驼峰（PascalCase）", TextTransform::Style::UpperCamel},
+        {"snake", "转为 Snake（snake_case）", TextTransform::Style::Snake},
+        {"upperSnake", "转为大写 Snake（UPPER_SNAKE_CASE）", TextTransform::Style::UpperSnake},
+        {"kebab", "转为短横线（kebab-case）", TextTransform::Style::Kebab},
+};
+
 inline void populate(QMenu* menu, QWidget* editor) {
-    if (!supports(editor)) return;
+    if (!writable(editor)) {
+        delete menu->findChild<QMenu*>(QStringLiteral("textTransformMenu"), Qt::FindDirectChildrenOnly);
+        return;
+    }
     auto* transforms = menu->findChild<QMenu*>(QStringLiteral("textTransformMenu"), Qt::FindDirectChildrenOnly);
     if (!transforms) {
         menu->addSeparator();
@@ -152,17 +166,7 @@ inline void populate(QMenu* menu, QWidget* editor) {
     }
     transforms->clear();
     const Target range = writable(editor) ? target(editor) : Target{};
-    struct Action { const char* id; const char* label; TextTransform::Style style; };
-    const Action entries[] = {
-        {"upper", "转为大写", TextTransform::Style::Upper},
-        {"lower", "转为小写", TextTransform::Style::Lower},
-        {"lowerCamel", "转为小驼峰（camelCase）", TextTransform::Style::LowerCamel},
-        {"upperCamel", "转为大驼峰（PascalCase）", TextTransform::Style::UpperCamel},
-        {"snake", "转为 Snake（snake_case）", TextTransform::Style::Snake},
-        {"upperSnake", "转为大写 Snake（UPPER_SNAKE_CASE）", TextTransform::Style::UpperSnake},
-        {"kebab", "转为短横线（kebab-case）", TextTransform::Style::Kebab},
-    };
-    for (const auto& entry : entries) {
+    for (const auto& entry : conversionActions) {
         auto* action = transforms->addAction(QString::fromUtf8(entry.label));
         action->setObjectName(QStringLiteral("textTransform_") + QString::fromLatin1(entry.id));
         const QString replacement = TextTransform::convert(range.text, entry.style);

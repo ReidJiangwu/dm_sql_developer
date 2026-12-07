@@ -310,7 +310,7 @@ void ResultExportDialog::acceptRequest() {
     if (QFileInfo::exists(selected.path) && MessagePrompt::show(QMessageBox::Question, this,
             QStringLiteral("替换文件"), QStringLiteral("目标文件已存在，是否替换？\n%1").arg(selected.path),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("替换文件"), QStringLiteral("保留原文件")) != QMessageBox::Yes) return;
+            QStringLiteral("替换"), QStringLiteral("取消")) != QMessageBox::Yes) return;
     QSettings().setValue(QStringLiteral("results/exportFormat"), static_cast<int>(selected.format));
     accept();
 }

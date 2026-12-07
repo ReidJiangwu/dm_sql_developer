@@ -3,7 +3,6 @@
 #include "Theme.h"
 
 #include <QDialogButtonBox>
-#include <QCheckBox>
 #include <QProgressBar>
 #include <QFile>
 #include <QEvent>
@@ -66,8 +65,10 @@ HelpDocumentDialog::HelpDocumentDialog(QWidget* parent) : QDialog(parent) {
     contents_->setObjectName(QStringLiteral("helpDocumentContents"));
     contents_->setAccessibleName(QStringLiteral("帮助章节目录"));
     contents_->setMinimumWidth(150);
-    contents_->setWordWrap(true);
-    contents_->setSpacing(3);
+    contents_->setWordWrap(false);
+    contents_->setTextElideMode(Qt::ElideRight);
+    contents_->setUniformItemSizes(true);
+    contents_->setSpacing(0);
     auto* page = new QWidget(splitter);
     auto* pageLayout = new QVBoxLayout(page);
     pageLayout->setContentsMargins(0, 0, 0, 0);
@@ -149,11 +150,6 @@ HelpDocumentDialog::HelpDocumentDialog(QWidget* parent) : QDialog(parent) {
     migrationProgress_->setRange(0, 0);
     migrationProgress_->hide();
     layout->addWidget(migrationProgress_);
-    migrationHistory_ = new QCheckBox(QStringLiteral("同时迁移其余旧文件（可选，可能较大）"), this);
-    migrationHistory_->setObjectName(QStringLiteral("legacyMigrationIncludeHistory"));
-    migrationHistory_->setChecked(false);
-    migrationHistory_->setToolTip(QStringLiteral("默认仅迁移连接、设置、集群配置及密码，不扫描历史备份、日志、缓存或崩溃转储。旧目录全部保留。"));
-    layout->addWidget(migrationHistory_);
     auto* migrate = buttons->addButton(QStringLiteral("一键迁移旧版数据…"), QDialogButtonBox::ActionRole);
     migrate_ = migrate;
     migrate->setObjectName(QStringLiteral("migrateLegacyDataButton"));
@@ -223,13 +219,10 @@ void HelpDocumentDialog::openForReading() {
 void HelpDocumentDialog::setLegacyMigrationBusy(bool busy) {
     migrationBusy_ = busy;
     migrate_->setEnabled(!busy);
-    migrationHistory_->setEnabled(!busy);
     migrationStatus_->setVisible(busy);
     migrationProgress_->setVisible(busy);
     if (busy) { migrationStatus_->setText(QStringLiteral("正在检查旧版数据，请稍候…")); migrationProgress_->setRange(0, 0); }
 }
-
-bool HelpDocumentDialog::includeLegacyHistory() const { return migrationHistory_->isChecked(); }
 
 void HelpDocumentDialog::setLegacyMigrationProgress(const LegacyDataMigration::Progress& progress) {
     if (!migrationBusy_) return;

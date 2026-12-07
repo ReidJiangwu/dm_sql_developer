@@ -9,7 +9,6 @@ class QLineEdit;
 class QListWidget;
 class QPushButton;
 class QTextBrowser;
-class QCheckBox;
 class QProgressBar;
 class QSpinBox;
 
@@ -20,7 +19,6 @@ public:
     void openForReading();
     void setLegacyMigrationBusy(bool busy);
     void setLegacyMigrationProgress(const LegacyDataMigration::Progress& progress);
-    bool includeLegacyHistory() const;
 
 signals:
     void legacyMigrationRequested();
@@ -52,7 +50,6 @@ private:
     QPushButton* next_ = nullptr;
     QPushButton* migrate_ = nullptr;
     QLabel* migrationStatus_ = nullptr;
-    QCheckBox* migrationHistory_ = nullptr;
     QProgressBar* migrationProgress_ = nullptr;
     bool migrationBusy_ = false;
     bool opened_ = false;

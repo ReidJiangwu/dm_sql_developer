@@ -78,6 +78,7 @@ pub struct Document {
     pub text: Rope,
     pub tree: Option<Tree>,
     semantic: std::sync::OnceLock<SemanticSnapshot>,
+    pub(crate) symbol_snapshot: std::cell::RefCell<Option<(i64, Vec<crate::symbols::OutlineSymbol>)>>,
     parser: Parser,
 }
 
@@ -92,6 +93,7 @@ impl Document {
             text: rope,
             tree,
             semantic: Default::default(),
+            symbol_snapshot: Default::default(),
             parser,
         })
     }

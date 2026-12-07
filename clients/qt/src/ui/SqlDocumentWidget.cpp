@@ -16,6 +16,7 @@
 #include "../core/EditableQuery.h"
 #include "../core/DbaDiagnostics.h"
 #include "../core/SqlStatementParser.h"
+#include "../core/DmExecutionPlanParser.h"
 #include "../core/SqlSafetyAnalyzer.h"
 #include "../core/SqlTools.h"
 #include "../core/RuntimeErrorParser.h"
@@ -29,6 +30,7 @@
 #include "TableCopySupport.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QCheckBox>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -40,6 +42,9 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFontMetricsF>
+#include <QGraphicsScene>
+#include <QGraphicsItem>
+#include <QGraphicsView>
 #include <QFormLayout>
 #include <QFutureWatcher>
 #include <QFileDialog>
@@ -50,8 +55,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeySequence>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMetaObject>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QLineEdit>
@@ -61,12 +69,14 @@
 #include <QShortcut>
 #include <QInputDialog>
 #include <QSplitter>
+#include <QStackedWidget>
 #include "OutputSplitSettings.h"
 #include <QTableView>
 #include <QTableWidget>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTextCursor>
+#include <QTextBlock>
 #include <QTextDocument>
 #include <QTimer>
 #include <QThread>
@@ -84,6 +94,8 @@
 #include <QHBoxLayout>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
+#include <QWheelEvent>
 #include <QSortFilterProxyModel>
 #include <QRegularExpression>
 #include <QtConcurrent>
@@ -93,6 +105,96 @@
 #include <utility>
 
 namespace {
+
+class PlanTextView final : public QPlainTextEdit {
+    class Gutter final : public QWidget {
+    public:
+        explicit Gutter(PlanTextView* view) : QWidget(view), view_(view) {}
+
+    protected:
+        void paintEvent(QPaintEvent*) override { view_->paintLineNumbers(this); }
+
+    private:
+        PlanTextView* view_;
+    };
+
+public:
+    explicit PlanTextView(QWidget* parent) : QPlainTextEdit(parent), gutter_(this) {
+        setReadOnly(true);
+        setLineWrapMode(QPlainTextEdit::NoWrap);
+        setFont(Theme::editorFont());
+        connect(this, &QPlainTextEdit::blockCountChanged, this, &PlanTextView::layoutGutter);
+        connect(this, &QPlainTextEdit::updateRequest, &gutter_, [this] { gutter_.update(); });
+        layoutGutter();
+    }
+
+    void setPlanText(const QString& text, bool singleColumn) {
+        static const QRegularExpression numberedPlan(QStringLiteral("^[ \\t]*\\d+[ \\t]+#"));
+        showNumbers_ = !singleColumn || !numberedPlan.match(text).hasMatch();
+        setPlainText(text);
+        layoutGutter();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QPlainTextEdit::resizeEvent(event);
+        layoutGutter();
+    }
+
+    void changeEvent(QEvent* event) override {
+        QPlainTextEdit::changeEvent(event);
+        if (event->type() == QEvent::FontChange) layoutGutter();
+    }
+
+private:
+    void layoutGutter() {
+        const int width = showNumbers_
+            ? fontMetrics().horizontalAdvance(QString::number(blockCount())) + 16 : 0;
+        setViewportMargins(width, 0, 0, 0);
+        const QRect area = viewport()->geometry();
+        gutter_.setGeometry(area.x() - width, area.y(), width, area.height());
+    }
+
+    void paintLineNumbers(QWidget* gutter) const {
+        QPainter painter(gutter);
+        painter.fillRect(gutter->rect(), palette().alternateBase());
+        painter.setPen(palette().color(QPalette::Text));
+        painter.setFont(font());
+        for (QTextBlock block = firstVisibleBlock(); block.isValid(); block = block.next()) {
+            const QRectF bounds = blockBoundingGeometry(block).translated(contentOffset());
+            if (bounds.top() >= gutter->height()) break;
+            painter.drawText(QRectF(0, bounds.top(), gutter->width() - 6, bounds.height()),
+                Qt::AlignRight | Qt::AlignTop, QString::number(block.blockNumber() + 1));
+        }
+    }
+
+    Gutter gutter_;
+    bool showNumbers_ = true;
+};
+
+class PlanGraphView final : public QGraphicsView {
+public:
+    explicit PlanGraphView(QWidget* parent) : QGraphicsView(parent) {
+        setScene(new QGraphicsScene(this));
+        setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        setDragMode(QGraphicsView::ScrollHandDrag);
+        setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
+        setRenderHint(QPainter::Antialiasing);
+    }
+
+protected:
+    void wheelEvent(QWheelEvent* event) override {
+        if (!event->modifiers().testFlag(Qt::ControlModifier) || event->angleDelta().y() == 0) {
+            QGraphicsView::wheelEvent(event);
+            return;
+        }
+        const qreal current = transform().m11();
+        const qreal step = event->angleDelta().y() > 0 ? 1.15 : 1.0 / 1.15;
+        const qreal factor = qBound<qreal>(0.35, current * step, 3.0) / current;
+        scale(factor, factor);
+        event->accept();
+    }
+};
 
 void showResultCellContent(QWidget* owner, const QueryResultModel* model,
     const QModelIndex& source, DpiSession* session, std::function<void()> saveAs = {}) {
@@ -148,7 +250,7 @@ void showResultCellContent(QWidget* owner, const QueryResultModel* model,
 }
 
 struct ImportParseResult {
-    QVector<QStringList> rows;
+    QueryResultModel::PasteGrid grid;
     QString error;
 };
 
@@ -170,6 +272,9 @@ ImportParseResult parseDelimitedImport(
     QStringList row;
     QString cell;
     bool quoted = false;
+    int line = 1;
+    int recordStart = 1;
+    QVector<int> fileLines;
     for (int offset = 0; offset <= text.size(); ++offset) {
         const QChar value = offset < text.size() ? text[offset] : QLatin1Char('\n');
         const QChar next = offset + 1 < text.size() ? text[offset + 1] : QChar();
@@ -187,7 +292,11 @@ ImportParseResult parseDelimitedImport(
             if (value == QLatin1Char('\r') && next == QLatin1Char('\n')) ++offset;
             row.push_back(cell);
             cell.clear();
-            if (!(row.size() == 1 && row[0].isEmpty())) rows.push_back(row);
+            if (!(row.size() == 1 && row[0].isEmpty())) {
+                rows.push_back(row);
+                fileLines.append(recordStart);
+            }
+            recordStart = ++line;
             row.clear();
             if (rows.size() > 10'001) {
                 result.error = QStringLiteral("单次导入最多 10,000 行。");
@@ -195,6 +304,8 @@ ImportParseResult parseDelimitedImport(
             }
         } else {
             cell += value;
+            if (value == QLatin1Char('\n')
+                    || (value == QLatin1Char('\r') && next != QLatin1Char('\n'))) ++line;
         }
     }
     if (quoted || rows.isEmpty()) {
@@ -219,15 +330,30 @@ ImportParseResult parseDelimitedImport(
     for (int rowIndex = firstData; rowIndex < rows.size(); ++rowIndex) {
         if (rows[rowIndex].size() != columns.size()) {
             result.error = QStringLiteral("第 %1 行字段数为 %2，目标列数为 %3。")
-                .arg(rowIndex + 1).arg(rows[rowIndex].size()).arg(columns.size());
+                .arg(fileLines.at(rowIndex)).arg(rows[rowIndex].size()).arg(columns.size());
             return result;
         }
-        result.rows.append(rows[rowIndex]);
+        result.grid.rows.append(rows[rowIndex]);
+        result.grid.importLines.append(fileLines.at(rowIndex));
+        QVector<bool> nulls;
+        for (const auto& field : rows[rowIndex])
+            nulls.append(field.compare(QStringLiteral("NULL"), Qt::CaseInsensitive) == 0);
+        result.grid.nullCells.append(std::move(nulls));
     }
     return result;
 }
 
 } // namespace
+
+namespace {
+constexpr int kMessagesTab = 0;
+constexpr int kResultsTab = 1;
+constexpr int kPlanTab = 2;
+constexpr int kScriptOutputTab = 3;
+constexpr int kStatisticsTab = 4;
+constexpr int kSessionTab = 5;
+constexpr int kErrorsTab = 6;
+}
 
 QByteArray SqlDocumentWidget::gridWorkspaceState() const {
     QJsonObject state;
@@ -238,7 +364,7 @@ QByteArray SqlDocumentWidget::gridWorkspaceState() const {
     for (int size : splitSizes_) splitSizes.append(size);
     state.insert(QStringLiteral("splitSizes"), splitSizes);
     state.insert(QStringLiteral("outputExpanded"), outputExpanded_);
-    const QStringList pages{"results", "messages", "plan", "scriptOutput", "statistics", "session", "errors"};
+    const QStringList pages{"messages", "results", "plan", "scriptOutput", "statistics", "session", "errors"};
     state.insert(QStringLiteral("outputPage"), pages.value(outputTabs_->currentIndex()));
 
     const int index = resultTabs_ == nullptr ? -1 : resultTabs_->currentIndex();
@@ -290,8 +416,9 @@ void SqlDocumentWidget::restoreGridWorkspaceState(const QByteArray& state) {
             {split.at(0).toInt(), split.at(1).toInt()});
         if (splitter_ != nullptr && outputExpanded_) splitter_->setSizes(splitSizes_);
     }
-    const QStringList pages{"results", "messages", "plan", "scriptOutput", "statistics", "session", "errors"};
-    outputTabs_->setCurrentIndex(qMax(0, pages.indexOf(object.value(QStringLiteral("outputPage")).toString())));
+    const QStringList pages{"messages", "results", "plan", "scriptOutput", "statistics", "session", "errors"};
+    const int restoredTab = qMax(0, pages.indexOf(object.value(QStringLiteral("outputPage")).toString()));
+    outputTabs_->setCurrentIndex(outputTabs_->isTabVisible(restoredTab) ? restoredTab : kMessagesTab);
     setOutputExpanded(object.value(QStringLiteral("outputExpanded")).toBool(false));
     if (!resultModels_.isEmpty()) applyGridWorkspaceState(0, true);
 }
@@ -502,7 +629,7 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
 
     environmentBanner_ = new QLabel(sqlPage);
     environmentBanner_->setObjectName(QStringLiteral("environmentBanner"));
-    environmentBanner_->setContentsMargins(8, 4, 8, 4);
+    environmentBanner_->setContentsMargins(8, 3, 8, 3);
     environmentBanner_->setAccessibleName(QStringLiteral("当前数据库环境安全提醒"));
     environmentBanner_->hide();
     sqlLayout->addWidget(environmentBanner_);
@@ -603,35 +730,66 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
     bindPanel_ = new QWidget(sqlPage);
     bindPanel_->setObjectName(QStringLiteral("sqlBindPanel"));
     auto* bindLayout = new QVBoxLayout(bindPanel_);
-    bindLayout->setContentsMargins(6, 3, 6, 3);
-    bindLayout->setSpacing(3);
+    bindLayout->setContentsMargins(8, 3, 8, 5);
+    bindLayout->setSpacing(2);
     auto* bindHeader = new QHBoxLayout();
-    bindHeader->addWidget(new QLabel(QStringLiteral("绑定变量"), bindPanel_));
-    bindStatus_ = new QLabel(QStringLiteral("参数值通过驱动绑定，不写入 SQL 或执行日志。"), bindPanel_);
+    auto* bindTitle = new QLabel(QStringLiteral("绑定变量"), bindPanel_);
+    bindTitle->setObjectName(QStringLiteral("sqlBindHeading"));
+    bindTitle->setToolTip(QStringLiteral("参数值通过驱动绑定，不写入 SQL 或执行日志。"));
+    bindHeader->addWidget(bindTitle);
+    bindStatus_ = new SingleLineStatusLabel(bindPanel_);
+    bindStatus_->setObjectName(QStringLiteral("sqlBindStatus"));
     bindHeader->addWidget(bindStatus_, 1);
     auto* closeBinds = new QToolButton(bindPanel_);
-    closeBinds->setText(QStringLiteral("×"));
+    closeBinds->setIcon(InterfaceIcons::icon(QStringLiteral(":/icons/close.svg")));
+    closeBinds->setAutoRaise(true);
     closeBinds->setToolTip(QStringLiteral("关闭绑定变量面板（Esc）"));
     closeBinds->setAccessibleName(QStringLiteral("关闭绑定变量面板"));
     bindHeader->addWidget(closeBinds);
     bindLayout->addLayout(bindHeader);
-    bindTable_ = new QTableWidget(0, 4, bindPanel_);
+    bindTable_ = new QTableWidget(0, 6, bindPanel_);
     bindTable_->setObjectName(QStringLiteral("sqlBindTable"));
     bindTable_->setAccessibleName(QStringLiteral("SQL 绑定变量"));
     bindTable_->setHorizontalHeaderLabels({QStringLiteral("名称"), QStringLiteral("类型"),
-        QStringLiteral("值"), QStringLiteral("NULL")});
+        QStringLiteral("输入值"), QStringLiteral("NULL"), QStringLiteral("方向"), QStringLiteral("返回值")});
     bindTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     bindTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     bindTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     bindTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    bindTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
     bindTable_->verticalHeader()->hide();
-    bindTable_->setMaximumHeight(150);
+    bindTable_->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    bindTable_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    bindTable_->setAlternatingRowColors(true);
+    bindTable_->setShowGrid(false);
+    connect(bindTable_->verticalHeader(), &QHeaderView::sectionResized,
+        this, &SqlDocumentWidget::fitBindTableHeight);
+    connect(bindTable_->horizontalHeader(), &QHeaderView::geometriesChanged,
+        this, &SqlDocumentWidget::fitBindTableHeight);
+    connect(bindTable_->horizontalScrollBar(), &QScrollBar::rangeChanged,
+        this, &SqlDocumentWidget::fitBindTableHeight);
     bindLayout->addWidget(bindTable_);
     connect(closeBinds, &QToolButton::clicked, bindPanel_, &QWidget::hide);
     auto* closeBindsShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), bindPanel_);
     closeBindsShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(closeBindsShortcut, &QShortcut::activated, closeBinds, &QToolButton::click);
     bindPanel_->hide();
+    bindPanelRefresh_ = new QTimer(bindPanel_);
+    bindPanelRefresh_->setObjectName(QStringLiteral("sqlBindPanelRefresh"));
+    bindPanelRefresh_->setSingleShot(true);
+    bindPanelRefresh_->setInterval(150);
+    const auto scheduleBindRefresh = [this]() {
+        if (!bindPanel_->isHidden()) bindPanelRefresh_->start();
+    };
+    connect(editor_, &QPlainTextEdit::textChanged, this, scheduleBindRefresh);
+    connect(editor_, &QPlainTextEdit::selectionChanged, this, scheduleBindRefresh);
+    connect(bindPanelRefresh_, &QTimer::timeout, this, [this]() {
+        if (bindPanel_->isHidden()) return;
+        const QString selected = editor_->textCursor().selectedText().replace(QChar::ParagraphSeparator, '\n');
+        const QString sql = selected.trimmed().isEmpty() ? editor_->toPlainText() : selected;
+        bindStatus_->clear();
+        showBindRows(SqlTools::namedBindPlan(sql).names);
+    });
     sqlLayout->addWidget(bindPanel_);
     splitter_->addWidget(sqlPage);
 
@@ -641,6 +799,7 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
     outputLayout->setContentsMargins(0, 0, 0, 0);
     outputLayout->setSpacing(0);
     outputHeader_ = new QWidget(outputPane_);
+    outputHeader_->setObjectName(QStringLiteral("sqlOutputHeader"));
     auto* outputHeaderLayout = new QHBoxLayout(outputHeader_);
     outputHeaderLayout->setContentsMargins(6, 0, 6, 0);
     outputToggle_ = new QToolButton(outputHeader_);
@@ -806,43 +965,88 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
     resultTabs_ = new QTabWidget(resultsPage);
     resultTabs_->setObjectName(QStringLiteral("queryResultTabs"));
     resultTabs_->setDocumentMode(true);
-    resultTabs_->setTabBarAutoHide(true);
+    resultTabs_->tabBar()->hide();
     resultTabs_->setAccessibleName(QStringLiteral("查询结果集"));
     resultsLayout->addWidget(resultTabs_, 1);
     resultsLayout->addWidget(resultControlBar);
-    outputTabs_->addTab(resultsPage, QStringLiteral("结果"));
-
     output_ = new QPlainTextEdit(outputTabs_); LogView::configure(output_);
     output_->setObjectName(QStringLiteral("sqlOutput"));
     output_->setReadOnly(true);
     output_->setPlainText(QStringLiteral("尚未执行 SQL。"));
     output_->setAccessibleName(QStringLiteral("SQL 输出与错误"));
     outputTabs_->addTab(output_, QStringLiteral("消息"));
+    outputTabs_->addTab(resultsPage, QStringLiteral("结果"));
 
     auto* planPage = new QWidget(outputTabs_);
     auto* planLayout = new QVBoxLayout(planPage);
     planLayout->setContentsMargins(0, 0, 0, 0);
     planLayout->setSpacing(0);
-    planModel_ = new QueryResultModel(planPage);
-    planTree_ = new QTreeWidget(planPage);
+    auto* planHeader = new QHBoxLayout();
+    planTabs_ = new QTabBar(planPage);
+    planTabs_->setObjectName(QStringLiteral("executionPlanNavigation"));
+    planTabs_->setAccessibleName(QStringLiteral("执行计划结果"));
+    planTabs_->setDocumentMode(true);
+    planTabs_->setExpanding(false);
+    planTabs_->setUsesScrollButtons(true);
+    planHeader->addWidget(planTabs_, 1);
+    auto* viewButton = new QToolButton(planPage);
+    viewButton->setObjectName(QStringLiteral("executionPlanViewMenu"));
+    viewButton->setAccessibleName(QStringLiteral("执行计划显示方式"));
+    viewButton->setProperty("menuButton", true);
+    viewButton->setProperty("instantMenuButton", true);
+    viewButton->setPopupMode(QToolButton::InstantPopup);
+    viewButton->setText(QStringLiteral("表格显示"));
+    auto* viewMenu = new QMenu(viewButton);
+    auto* viewActions = new QActionGroup(viewMenu);
+    viewButton->setMenu(viewMenu);
+    const auto addView = [this, viewButton, viewMenu, viewActions](PlanView mode, const QString& name) {
+        auto* action = viewMenu->addAction(name);
+        action->setCheckable(true);
+        viewActions->addAction(action);
+        action->setChecked(mode == planView_);
+        connect(action, &QAction::triggered, this, [this, viewButton, mode, name] {
+            planView_ = mode;
+            viewButton->setText(name);
+            updatePlanView();
+        });
+    };
+    addView(PlanView::Table, QStringLiteral("表格显示"));
+    addView(PlanView::Graph, QStringLiteral("图形显示"));
+    addView(PlanView::Text, QStringLiteral("文本显示"));
+    viewMenu->addSeparator();
+    addView(PlanView::Raw, QStringLiteral("原始结果"));
+    planHeader->addWidget(viewButton);
+    planLayout->addLayout(planHeader);
+
+    planViews_ = new QStackedWidget(planPage);
+    planTree_ = new QTreeWidget(planViews_);
     planTree_->setObjectName(QStringLiteral("executionPlanTree"));
     planTree_->setAccessibleName(QStringLiteral("数据库执行计划树"));
-    planTree_->setHeaderLabels({QStringLiteral("操作"), QStringLiteral("对象"),
-        QStringLiteral("预估行数"), QStringLiteral("代价")});
+    planTree_->setHeaderLabels({QStringLiteral("名称"), QStringLiteral("附加信息"),
+        QStringLiteral("代价"), QStringLiteral("记录行数"),
+        QStringLiteral("记录字节数"), QStringLiteral("描述")});
     planTree_->setUniformRowHeights(true);
-    planTable_ = new QTableView(planPage);
-    planTable_->setObjectName(QStringLiteral("executionPlanTable"));
-    planTable_->setAccessibleName(QStringLiteral("数据库真实执行计划"));
-    planTable_->setModel(planModel_);
-    planTable_->setAlternatingRowColors(true);
-    planTable_->setSortingEnabled(true);
-    planTable_->setWordWrap(false);
-    planTable_->horizontalHeader()->setSectionsMovable(true);
-    auto* planSplitter = new QSplitter(Qt::Horizontal, planPage);
-    planSplitter->addWidget(planTree_);
-    planSplitter->addWidget(planTable_);
-    planSplitter->setSizes({420, 520});
-    planLayout->addWidget(planSplitter);
+    planTree_->setAlternatingRowColors(true);
+    planTree_->setRootIsDecorated(true);
+    planTree_->setIndentation(16);
+    planGraph_ = new PlanGraphView(planViews_);
+    planGraph_->setObjectName(QStringLiteral("executionPlanGraph"));
+    planGraph_->setAccessibleName(QStringLiteral("数据库执行计划算子图"));
+    planGraph_->setToolTip(QStringLiteral("拖动浏览，按住 Ctrl 滚动可缩放"));
+    planText_ = new PlanTextView(planViews_);
+    planText_->setObjectName(QStringLiteral("executionPlanText"));
+    planText_->setAccessibleName(QStringLiteral("数据库执行计划文本"));
+    planRawResults_ = new QStackedWidget(planViews_);
+    planRawResults_->setObjectName(QStringLiteral("executionPlanResults"));
+    planViews_->addWidget(planTree_);
+    planViews_->addWidget(planGraph_);
+    planViews_->addWidget(planText_);
+    planViews_->addWidget(planRawResults_);
+    planLayout->addWidget(planViews_, 1);
+    addPlanResultPage({}, 0);
+    planGraph_->installEventFilter(this);
+    connect(planTabs_, &QTabBar::currentChanged, this,
+        &SqlDocumentWidget::selectPlanResultPage);
     outputTabs_->addTab(planPage, QStringLiteral("执行计划"));
 
     auto* scriptPage = new QWidget(outputTabs_);
@@ -854,9 +1058,9 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
     serverOutputAction_ = scriptToolBar->addAction(QStringLiteral("服务器输出"));
     serverOutputAction_->setObjectName(QStringLiteral("serverOutputAction"));
     serverOutputAction_->setCheckable(true);
-    serverOutputAction_->setChecked(false);
+    serverOutputAction_->setChecked(true);
     serverOutputAction_->setToolTip(
-        QStringLiteral("按需启用 DBMS_OUTPUT；开启时使用最大 1000000 字节缓冲区"));
+        QStringLiteral("连接后默认启用 DBMS_OUTPUT（最大 1000000 字节缓冲区）；PRINT 输出始终显示在消息中"));
     scriptToolBar->addSeparator();
     QAction* copyScript = scriptToolBar->addAction(QStringLiteral("复制"));
     QAction* clearScript = scriptToolBar->addAction(QStringLiteral("清空"));
@@ -931,13 +1135,51 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
             menu.exec(runtimeErrors_->viewport()->mapToGlobal(point));
         });
     outputTabs_->addTab(runtimeErrors_, QStringLiteral("错误堆栈"));
-    auto* navigation = new CompactTabNavigation(outputTabs_, outputHeader_);
-    navigation->activated = [this]() {
+    outputTabs_->setTabVisible(kResultsTab, false);
+    outputTabs_->setTabVisible(kPlanTab, false);
+    outputTabs_->setTabVisible(kErrorsTab, false);
+    outputTabs_->setCurrentIndex(kMessagesTab);
+    outputTabs_->tabBar()->hide();
+    queryNavigation_ = new CompactNavigationTabBar(outputHeader_);
+    queryNavigation_->setObjectName(QStringLiteral("sqlQueryNavigation"));
+    queryNavigation_->setDocumentMode(true);
+    queryNavigation_->setExpanding(false);
+    queryNavigation_->setUsesScrollButtons(true);
+    outputHeaderLayout->insertWidget(1, queryNavigation_, 1);
+    auto activateQuery = [this](int tab) {
+        if (tab < 0 || tab > resultTabs_->count()) return;
         outputRevealAvailable_ = false;
         pendingOutputPage_ = -1;
+        if (tab > 0) resultTabs_->setCurrentIndex(tab - 1);
+        outputTabs_->setCurrentIndex(tab == 0 ? kMessagesTab : kResultsTab);
         setOutputExpanded(true);
     };
-    outputHeaderLayout->insertWidget(1, navigation, 1);
+    connect(queryNavigation_, &QTabBar::currentChanged, this, activateQuery);
+    connect(queryNavigation_, &QTabBar::tabBarClicked, this, activateQuery);
+    auto* details = new QToolButton(outputHeader_);
+    details->setObjectName(QStringLiteral("sqlOutputDetailsMenuButton"));
+    details->setProperty("menuButton", true);
+    details->setProperty("instantMenuButton", true);
+    details->setText(QStringLiteral("更多"));
+    details->setToolTip(QStringLiteral("查看脚本输出、统计、会话、执行计划和错误堆栈"));
+    details->setPopupMode(QToolButton::InstantPopup);
+    auto* detailsMenu = new QMenu(details);
+    details->setMenu(detailsMenu);
+    connect(detailsMenu, &QMenu::aboutToShow, this, [this, detailsMenu]() {
+        detailsMenu->clear();
+        for (int i = kPlanTab; i < outputTabs_->count(); ++i) {
+            if (!outputTabs_->isTabVisible(i)) continue;
+            detailsMenu->addAction(outputTabs_->tabText(i), this, [this, i]() {
+                outputRevealAvailable_ = false;
+                pendingOutputPage_ = -1;
+                outputTabs_->setCurrentIndex(i);
+                setOutputExpanded(true);
+            });
+        }
+    });
+    outputHeaderLayout->insertWidget(2, details);
+    connect(outputTabs_, &QTabWidget::currentChanged, this, &SqlDocumentWidget::syncQueryNavigation);
+    syncQueryNavigation();
     outputHeaderLayout->setStretchFactor(outputTaskLabel_, 0);
     outputTaskLabel_->setMaximumWidth(180);
     installEventFilter(this);
@@ -947,19 +1189,16 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
     splitter_->setStretchFactor(0, 1);
     splitter_->setStretchFactor(1, 1);
     splitter_->setSizes(splitSizes_);
-    splitter_->handle(1)->installEventFilter(this);
-    splitter_->handle(1)->setToolTip(QStringLiteral("上下拖动调整编辑区与结果区；Ctrl+Alt+3 恢复上下分屏"));
-    connect(splitter_, &QSplitter::splitterMoved, this, [this]() {
-        if (outputExpanded_ && splitter_->widget(0)->isVisible() && splitter_->widget(1)->isVisible()) {
-            const QList<int> sizes = splitter_->sizes();
-            if (sizes.size() != 2 || sizes.at(0) <= 0
-                    || sizes.at(1) <= outputHeader_->sizeHint().height()) return;
-            splitSizes_ = OutputSplitSettings::normalizedSizes(sizes);
-            OutputSplitSettings::rememberSizes(QStringLiteral("sqlWindow/outputSplitSizes"), splitSizes_);
-        }
-    });
+    auto* handle = splitter_->handle(1);
+    handle->setObjectName(QStringLiteral("sqlOutputSplitHandle"));
+    handle->setFocusPolicy(Qt::StrongFocus);
+    handle->setAccessibleName(QStringLiteral("调整 SQL 编辑区与结果区高度"));
+    handle->setToolTip(QStringLiteral("拖动或按 ↑ / ↓ 调整高度，Ctrl+Alt+3 恢复上下分屏"));
+    handle->installEventFilter(this);
+    connect(splitter_, &QSplitter::splitterMoved, this, &SqlDocumentWidget::rememberOutputSplitSizes);
     setOutputExpanded(false);
     connect(resultTabs_, &QTabWidget::currentChanged, this, [this]() {
+        syncQueryNavigation();
         applyResultPage(resultTabs_->currentIndex());
         updateResultSummary();
     });
@@ -1004,11 +1243,16 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
         const bool connectionChanged = !profile_.id.isEmpty() && profile_.id != profile.id;
         profile_ = profile;
         connectingProfile_ = {};
+        gridRollbackUnconfirmed_ = false;
         transactionSessionInvalid_ = false;
         transactionOutcomeUnknown_ = false;
         databaseVersion_.clear();
         if (connectionChanged) {
             resetExecutionOutput(false);
+        }
+        if (serverOutputAction_ != nullptr && serverOutputAction_->isChecked()) {
+            QMetaObject::invokeMethod(session_, &DpiSession::setScriptOutputEnabled,
+                Qt::QueuedConnection, true);
         }
         updateContextLabels();
         updateActions();
@@ -1033,6 +1277,18 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
     });
     connect(session_, &DpiSession::batchReady, this, &SqlDocumentWidget::handleBatch);
     connect(session_, &DpiSession::planBatchReady, this, &SqlDocumentWidget::handlePlanBatch);
+    connect(session_, &DpiSession::bindOutput, this,
+        [this](quint64 execution, const QString& name, const QString& text, bool isNull) {
+            for (int row = 0; row < bindTable_->rowCount(); ++row) {
+                auto* output = bindTable_->item(row, 5);
+                if (output->data(Qt::UserRole).toULongLong() == execution
+                        && bindTable_->item(row, 0)->text().compare(name, Qt::CaseInsensitive) == 0) {
+                    output->setText(isNull ? QStringLiteral("NULL") : text);
+                    output->setToolTip(isNull ? QStringLiteral("数据库空值") : QString());
+                    break;
+                }
+            }
+        });
     connect(session_, &DpiSession::scriptOutput, this, &SqlDocumentWidget::appendScriptOutput);
     connect(session_, &DpiSession::scriptOutputStateChanged, this,
         [this](bool enabled, bool success, const QString& detail) {
@@ -1043,9 +1299,11 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
         });
     connect(session_, &DpiSession::transactionStateChanged, this, [this](bool pending) {
         databaseTransactionPending_ = pending;
-        appendSessionEvent(QStringLiteral("事务"),
-            pending ? QStringLiteral("数据库事务进入未提交状态")
-                    : QStringLiteral("数据库事务已结束"));
+        if (!pending && rollbackGridAfterTransaction_) gridRollbackUnconfirmed_ = false;
+        const QString detail = pending ? QStringLiteral("数据库事务进入未提交状态")
+            : transactionOutcomeUnknown_ || gridRollbackUnconfirmed_
+                ? QStringLiteral("原事务结果待核对") : QStringLiteral("数据库事务已结束");
+        appendSessionEvent(QStringLiteral("事务"), detail);
         if (!pending && rollbackGridAfterTransaction_) {
             rollbackGridAfterTransaction_ = false;
             for (QueryResultModel* model : resultModels_) {
@@ -1063,6 +1321,7 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
     connect(session_, &DpiSession::executionFinished, this,
         &SqlDocumentWidget::handleExecutionFinished);
     connect(session_, &DpiSession::changesApplied, this, [this](int rows) {
+        gridSavePending_ = false;
         bool inserted = false;
         for (QueryResultModel* model : resultModels_) inserted = inserted || model->hasNewRows();
         for (QueryResultModel* model : resultModels_) model->acceptChanges();
@@ -1089,7 +1348,7 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
         outputSummary_ = error.category == QStringLiteral("Cancelled")
             ? QStringLiteral("导出已取消，原文件保持不变") : QStringLiteral("导出失败：%1").arg(error.message);
         appendOutput(outputSummary_ + QStringLiteral("\n") + error.recovery);
-        outputTabs_->setTabText(1, error.category == QStringLiteral("Cancelled")
+        outputTabs_->setTabText(kMessagesTab, error.category == QStringLiteral("Cancelled")
             ? QStringLiteral("消息 · 已取消") : QStringLiteral("消息 · 导出失败"));
         updateContextLabels();
     });
@@ -1136,7 +1395,7 @@ SqlDocumentWidget::SqlDocumentWidget(int documentNumber, QWidget* parent)
         const bool filtered = filter != nullptr && !filter->text().isEmpty();
         const qint64 nextStart = static_cast<qint64>(
             resultCurrentPages_.value(index) + 1) * resultPageSize();
-        const qint64 availableRows = filtered ? proxy->rowCount() : model->totalRowsSeen();
+        const qint64 availableRows = proxy->rowCount() + (filtered ? 0 : model->firstRowNumber() - 1);
         if (nextStart < availableRows) {
             ++resultCurrentPages_[index];
             applyResultPage(index);
@@ -1216,6 +1475,7 @@ void SqlDocumentWidget::requestConnectionSwitch(
             QStringLiteral("提交后切换"), QMessageBox::AcceptRole);
         QPushButton* rollback = dialog.addButton(
             QStringLiteral("回滚后切换"), QMessageBox::DestructiveRole);
+        commit->setEnabled(isConnected() && !gridRollbackUnconfirmed_);
         dialog.addButton(QMessageBox::Cancel);
         dialog.exec();
         if (dialog.clickedButton() != commit && dialog.clickedButton() != rollback) {
@@ -1352,36 +1612,10 @@ void SqlDocumentWidget::executePlanCurrentSql() {
             QStringLiteral("输入 SQL 或选择要分析的文本。")});
         return;
     }
-    planModel_->reset({});
-    planTree_->clear();
-    statistics_->setRowCount(0);
-    lastDriverSql_ = QStringLiteral("EXPLAIN FOR ") + sql;
-    lastDriverSourceOffsets_.fill(0, QStringLiteral("EXPLAIN FOR ").size());
-    for (int index = 0; index < sql.size(); ++index) {
-        lastDriverSourceOffsets_.append(index);
-    }
-    lastExecutionSourceLength_ = sql.size();
-    editor_->setExecutionRange(lastExecutionStart_, sql.size());
-    lastExecutedSql_ = sql;
-    const quint64 executionId = ++nextExecutionId_;
-    activeExecutionId_ = executionId;
-    ResultExecutionContext context;
-    context.sourceSql = sql;
-    context.driverSql = lastDriverSql_;
-    context.documentStart = lastExecutionStart_;
-    context.sourceLength = sql.size();
-    context.driverSourceOffsets = lastDriverSourceOffsets_;
-    context.connectionProfileId = profile_.id;
-    executionContexts_.insert(executionId, std::move(context));
-    rememberEditorHistory();
-    beginExecutionFeedback(sql, true);
-    QMetaObject::invokeMethod(session_, [session = session_, sql, executionId]() {
-        session->clearRetainedExecutions();
-        session->executePlanForExecution(sql, executionId);
-    }, Qt::QueuedConnection);
+    executeSql(sql, lastExecutionStart_, false, true);
 }
 
-bool SqlDocumentWidget::executeSql(QString sql, int documentStart, bool preserveOutput) {
+bool SqlDocumentWidget::executeSql(QString sql, int documentStart, bool preserveOutput, bool requestPlan) {
     if (sql.trimmed().isEmpty()) {
         handleError({QStringLiteral("Validation"), 0, QStringLiteral("没有可执行的 SQL。"),
             QStringLiteral("输入 SQL 或选择要执行的文本。")});
@@ -1390,22 +1624,30 @@ bool SqlDocumentWidget::executeSql(QString sql, int documentStart, bool preserve
     const int sourceLength = sql.size();
     QVector<int> variableSourceOffsets;
     if (!resolveVariables(&sql, &variableSourceOffsets)) return false;
-    if (profile_.readOnly && !SqlSafetyAnalyzer::isReadOnly(sql)) {
+    if (requestPlan && SqlStatementParser::allStatements(sql).size() != 1) {
+        appendOutput(QStringLiteral("执行计划需要一条语句，请选择要分析的 SQL。"));
+        return false;
+    }
+    if (profile_.readOnly && !requestPlan && !SqlSafetyAnalyzer::isReadOnly(sql)) {
         handleError({QStringLiteral("ReadOnly"), 0,
             QStringLiteral("连接“%1”已设为只读，SQL 未发送到数据库。").arg(connectionDisplay()),
             QStringLiteral("切换到可写连接，或在连接管理中关闭只读属性。")});
         return false;
     }
-    if (!(preserveOutput && isConfirmedQueuedSql(sql, documentStart)) && !confirmDangerousSql(sql)) {
+    if (!requestPlan && !(preserveOutput && isConfirmedQueuedSql(sql, documentStart)) && !confirmDangerousSql(sql)) {
         appendOutput(QStringLiteral("已取消：危险 SQL 未发送到数据库。"));
         return false;
     }
     const SqlTools::NamedBindPlan bindPlan = SqlTools::namedBindPlan(sql);
     QVector<EditCellValue> bindValues;
-    if (!bindPlan.names.isEmpty()) {
+    if (bindPlan.names.isEmpty()) {
+        showBindRows({});
+    } else {
         if (ensureBindRows(bindPlan.names)) {
-            appendOutput(QStringLiteral("发现 %1 个命名绑定变量。请填写参数面板后再次执行。")
-                .arg(bindTable_->rowCount()));
+            const QString prompt = QStringLiteral("请填写 %1 个绑定变量，再执行 SQL。")
+                .arg(bindTable_->rowCount() - bindTable_->verticalHeader()->hiddenSectionCount());
+            bindStatus_->setText(prompt);
+            appendOutput(prompt);
             return false;
         }
         QString bindError;
@@ -1415,16 +1657,24 @@ bool SqlDocumentWidget::executeSql(QString sql, int documentStart, bool preserve
             appendOutput(QStringLiteral("绑定变量未发送：%1").arg(bindError));
             return false;
         }
-        bindStatus_->setText(QStringLiteral("已校验 %1 个参数位置；参数值不会写入执行日志。")
-            .arg(bindValues.size()));
+        bindStatus_->setText(QString());
     }
+    const bool explicitPlan = DmExecutionPlan::isExplainStatement(sql);
+    const bool plan = requestPlan || explicitPlan;
+    if (plan && std::any_of(bindValues.cbegin(), bindValues.cend(), [](const EditCellValue& value) {
+            return value.direction != BindDirection::In;
+        })) {
+        bindStatus_->setText(QStringLiteral("执行计划使用输入值，请将绑定参数方向设为 IN。"));
+        return false;
+    }
+    const QString prefix = requestPlan && !explicitPlan ? QStringLiteral("EXPLAIN FOR ") : QString();
     if (!preserveOutput || (executingStatementQueue_ && queuedStatementIndex_ == 0)) rememberEditorHistory();
     if (!preserveOutput) resetExecutionOutput();
     lastExecutionStart_ = documentStart;
     lastExecutionSourceLength_ = sourceLength;
-    lastDriverSql_ = bindPlan.sql;
-    lastDriverSourceOffsets_.clear();
-    lastDriverSourceOffsets_.reserve(bindPlan.sourceOffsets.size());
+    lastDriverSql_ = prefix + bindPlan.sql;
+    lastDriverSourceOffsets_.fill(0, prefix.size());
+    lastDriverSourceOffsets_.reserve(prefix.size() + bindPlan.sourceOffsets.size());
     for (int sourceOffset : bindPlan.sourceOffsets) {
         lastDriverSourceOffsets_.append(
             variableSourceOffsets.value(sourceOffset, qBound(0, sourceOffset, sourceLength)));
@@ -1435,22 +1685,23 @@ bool SqlDocumentWidget::executeSql(QString sql, int documentStart, bool preserve
     activeExecutionId_ = executionId;
     ResultExecutionContext context;
     context.sourceSql = sql;
-    context.driverSql = bindPlan.sql;
+    context.driverSql = lastDriverSql_;
     context.bindValues = bindValues;
     context.documentStart = documentStart;
     context.sourceLength = sourceLength;
     context.driverSourceOffsets = lastDriverSourceOffsets_;
     context.connectionProfileId = profile_.id;
     executionContexts_.insert(executionId, std::move(context));
-    beginExecutionFeedback(sql);
+    prepareBindOutputCells(bindValues, executionId);
+    beginExecutionFeedback(sql, plan);
     QMetaObject::invokeMethod(session_,
-        [session = session_, driverSql = bindPlan.sql, displaySql = sql,
+        [session = session_, driverSql = lastDriverSql_, displaySql = sql, plan,
             values = std::move(bindValues), executionId, pageSize = resultPageSize(),
             keepCursor = preserveOutput && queuedStatementIndex_ > 0]() mutable {
         if (keepCursor) session->suspendExecution();
         else session->clearRetainedExecutions();
         session->setFetchBatchSize(pageSize);
-        if (values.isEmpty()) session->executeForExecution(displaySql, executionId);
+        if (values.isEmpty() && !plan) session->executeForExecution(displaySql, executionId);
         else session->executeBoundForExecution(
             driverSql, displaySql, std::move(values), executionId);
     }, Qt::QueuedConnection);
@@ -1481,6 +1732,9 @@ void SqlDocumentWidget::rerunResult(int resultIndex) {
         appendOutput(QStringLiteral("已取消：未重新执行结果对应的危险 SQL。"));
         return;
     }
+    QStringList bindNames;
+    for (const auto& value : context.bindValues) bindNames.append(value.parameterName);
+    showBindRows(bindNames);
     resetExecutionOutput();
     lastExecutionStart_ = context.documentStart;
     lastExecutionSourceLength_ = context.sourceLength;
@@ -1494,6 +1748,7 @@ void SqlDocumentWidget::rerunResult(int resultIndex) {
     next.identity = {};
     next.completionSoundHandled = false;
     executionContexts_.insert(executionId, std::move(next));
+    prepareBindOutputCells(context.bindValues, executionId);
     beginExecutionFeedback(context.sourceSql);
     QMetaObject::invokeMethod(session_,
         [session = session_, sourceSql = context.sourceSql, driverSql = context.driverSql,
@@ -1504,6 +1759,20 @@ void SqlDocumentWidget::rerunResult(int resultIndex) {
         else session->executeBoundForExecution(
             driverSql, sourceSql, std::move(bindValues), executionId);
     }, Qt::QueuedConnection);
+}
+
+void SqlDocumentWidget::prepareBindOutputCells(const QVector<EditCellValue>& values, quint64 executionId) {
+    for (const auto& value : values) {
+        for (int row = 0; row < bindTable_->rowCount(); ++row) {
+            if (bindTable_->item(row, 0)->text().compare(value.parameterName, Qt::CaseInsensitive) != 0)
+                continue;
+            auto* output = bindTable_->item(row, 5);
+            output->setText({});
+            output->setToolTip({});
+            output->setData(Qt::UserRole, QVariant::fromValue(executionId));
+            break;
+        }
+    }
 }
 
 bool SqlDocumentWidget::ensureBindRows(const QStringList& names) {
@@ -1520,7 +1789,7 @@ bool SqlDocumentWidget::ensureBindRows(const QStringList& names) {
         auto* nameItem = new QTableWidgetItem(name);
         nameItem->setFlags(nameItem->flags() & ~Qt::ItemIsEditable);
         bindTable_->setItem(row, 0, nameItem);
-        auto* type = new QComboBox(bindTable_);
+        auto* type = new AdaptivePopupComboBox(bindTable_);
         type->addItems({QStringLiteral("VARCHAR"), QStringLiteral("INTEGER"),
             QStringLiteral("DECIMAL"), QStringLiteral("DOUBLE"), QStringLiteral("BOOLEAN"),
             QStringLiteral("DATE"), QStringLiteral("TIME"), QStringLiteral("TIMESTAMP"),
@@ -1532,12 +1801,52 @@ bool SqlDocumentWidget::ensureBindRows(const QStringList& names) {
         auto* nullValue = new QCheckBox(bindTable_);
         nullValue->setObjectName(QStringLiteral("sqlBindNull_%1").arg(name));
         bindTable_->setCellWidget(row, 3, nullValue);
-        connect(nullValue, &QCheckBox::toggled, value, &QLineEdit::setDisabled);
+        auto* direction = new AdaptivePopupComboBox(bindTable_);
+        direction->addItems({QStringLiteral("IN"), QStringLiteral("OUT"), QStringLiteral("IN OUT")});
+        bindTable_->setCellWidget(row, 4, direction);
+        auto* output = new QTableWidgetItem;
+        output->setFlags(output->flags() & ~Qt::ItemIsEditable);
+        bindTable_->setItem(row, 5, output);
+        auto updateInput = [=]() {
+            const bool acceptsInput = direction->currentIndex() != 1;
+            value->setEnabled(acceptsInput && !nullValue->isChecked());
+            nullValue->setEnabled(acceptsInput);
+        };
+        connect(direction, &QComboBox::currentIndexChanged, this, updateInput);
+        connect(nullValue, &QCheckBox::toggled, this, updateInput);
         existing.insert(key);
         added = true;
     }
-    if (!names.isEmpty()) bindPanel_->show();
+    showBindRows(names);
     return added;
+}
+
+void SqlDocumentWidget::showBindRows(const QStringList& names) {
+    bindPanelRefresh_->stop();
+    QSet<QString> activeNames;
+    for (const QString& name : names) activeNames.insert(name.toUpper());
+    int visibleRows = 0;
+    for (int row = 0; row < bindTable_->rowCount(); ++row) {
+        const bool active = activeNames.contains(bindTable_->item(row, 0)->text().toUpper());
+        bindTable_->setRowHidden(row, !active);
+        if (active) ++visibleRows;
+    }
+    bindPanel_->setVisible(visibleRows > 0);
+    fitBindTableHeight();
+}
+
+void SqlDocumentWidget::fitBindTableHeight() {
+    int height = bindTable_->horizontalHeader()->sizeHint().height() + 2 * bindTable_->frameWidth();
+    int visibleRows = 0;
+    for (int row = 0; row < bindTable_->rowCount() && visibleRows < 4; ++row) {
+        if (bindTable_->isRowHidden(row)) continue;
+        height += bindTable_->rowHeight(row);
+        ++visibleRows;
+    }
+    if (bindTable_->horizontalScrollBar()->maximum() > 0) {
+        height += bindTable_->horizontalScrollBar()->sizeHint().height();
+    }
+    if (bindTable_->maximumHeight() != height) bindTable_->setFixedHeight(height);
 }
 
 bool SqlDocumentWidget::collectBindValues(
@@ -1565,6 +1874,14 @@ bool SqlDocumentWidget::collectBindValues(
         const QString typeName = type->currentText();
         const QString text = input->text();
         EditCellValue value{text, nullValue->isChecked(), {}, DSQL_VARCHAR};
+        const int mode = qobject_cast<QComboBox*>(bindTable_->cellWidget(row, 4))->currentIndex();
+        value.direction = mode == 1 ? BindDirection::Out : mode == 2 ? BindDirection::InOut : BindDirection::In;
+        value.parameterName = name;
+        if (value.direction == BindDirection::Out) value.isNull = true;
+        if (value.direction != BindDirection::In && std::count_if(names.cbegin(), names.cend(), [&name](const QString& other) {
+                return other.compare(name, Qt::CaseInsensitive) == 0;
+            }) > 1)
+            return fail(QStringLiteral("输出参数 :%1 出现多次，请为各位置使用独立名称。").arg(name));
         if (value.isNull) {
             if (typeName == QStringLiteral("INTEGER")) value.driverType = DSQL_BIGINT;
             else if (typeName == QStringLiteral("DECIMAL")) value.driverType = DSQL_DEC;
@@ -1718,8 +2035,8 @@ bool SqlDocumentWidget::resolveVariables(QString* sql, QVector<int>* sourceOffse
     confirmation.setText(QStringLiteral("确认后才会将以下 SQL 发送到数据库。"));
     confirmation.layout()->addWidget(preview);
     confirmation.setStandardButtons(QMessageBox::Ok | QMessageBox::Cancel);
-    confirmation.button(QMessageBox::Ok)->setText(QStringLiteral("执行替换后的 SQL"));
-    confirmation.button(QMessageBox::Cancel)->setText(QStringLiteral("取消执行"));
+    confirmation.button(QMessageBox::Ok)->setText(QStringLiteral("执行"));
+    confirmation.button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
     confirmation.setDefaultButton(QMessageBox::Cancel);
     if (confirmation.exec() != QMessageBox::Ok) {
         appendOutput(QStringLiteral("已取消：变量替换结果未确认，语句未发送。"));
@@ -1931,7 +2248,7 @@ void SqlDocumentWidget::importDelimited() {
     updateActions();
     auto* watcher = new QFutureWatcher<ImportParseResult>(this);
     connect(watcher, &QFutureWatcher<ImportParseResult>::finished, this,
-        [this, watcher, model]() {
+        [this, watcher, model = QPointer<QueryResultModel>(model)]() {
         const ImportParseResult result = watcher->result();
         watcher->deleteLater();
         importInProgress_ = false;
@@ -1942,27 +2259,28 @@ void SqlDocumentWidget::importDelimited() {
             QMessageBox::critical(this, QStringLiteral("导入失败"), result.error);
             return;
         }
-        if (!model->isEditable()) {
+        if (!model || !model->isEditable()) {
             updateActions();
             QMessageBox::warning(this, QStringLiteral("导入已停止"),
                 QStringLiteral("后台解析期间结果集已变为只读，未追加任何数据。"));
             return;
         }
-        for (const QStringList& row : result.rows) {
-            const int targetRow = model->addRow();
-            for (int column = 0; column < row.size(); ++column) {
-                const QString& value = row[column];
-                if (value.compare(QStringLiteral("NULL"), Qt::CaseInsensitive) == 0) {
-                    model->setNull(model->index(targetRow, column));
-                } else {
-                    model->setData(model->index(targetRow, column), value, Qt::EditRole);
-                }
+        const int firstRow = model->rowCount();
+        if (!result.grid.rows.isEmpty()) {
+            const auto imported = model->paste(firstRow, 0, result.grid);
+            if (!imported.succeeded()) {
+                const int line = result.grid.importLines.value(imported.firstTargetRow - firstRow);
+                updateActions();
+                QMessageBox::warning(this, QStringLiteral("导入失败"), line > 0
+                    ? QStringLiteral("导入文件第 %1 行：%2").arg(line).arg(imported.error)
+                    : imported.error);
+                return;
             }
         }
         updateActions();
         QMessageBox::information(this, QStringLiteral("导入预览"),
             QStringLiteral("后台解析完成，已追加 %1 行到待提交网格。"
-                "请检查后点击“提交”，任一行失败将整批回滚。").arg(result.rows.size()));
+                "请检查后点击“提交”，写入失败时将尝试回滚当前事务。").arg(result.grid.rows.size()));
     });
     watcher->setFuture(QtConcurrent::run(
         [path, delimiter, columns]() { return parseDelimitedImport(path, delimiter, columns); }));
@@ -2010,7 +2328,7 @@ bool SqlDocumentWidget::confirmDangerousSql(const QString& sql, int batchCount) 
     dialog.setInformativeText(QStringLiteral("环境：%1\n连接：%2\n用户：%3\n\n%4")
         .arg(environmentDisplay(), connectionDisplay(), userDisplay(), reasons.join(QLatin1Char('\n'))));
     auto* cancelButton = dialog.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
-    auto* executeButton = dialog.addButton(QStringLiteral("继续执行"), QMessageBox::DestructiveRole);
+    auto* executeButton = dialog.addButton(QStringLiteral("继续"), QMessageBox::DestructiveRole);
     cancelButton->setDefault(true);
     cancelButton->setAutoDefault(true);
     executeButton->setAutoDefault(false);
@@ -2059,22 +2377,13 @@ void SqlDocumentWidget::cancelCurrentTask() {
 }
 
 void SqlDocumentWidget::commitTransaction() {
-    if (lobFileDialog_) return;
+    if (!isConnected() || isBusy() || importInProgress_ || gridRollbackUnconfirmed_) return;
     for (int resultIndex = 0; resultIndex < resultModels_.size(); ++resultIndex) {
         int row = -1;
         int column = -1;
         const QString error = resultModels_[resultIndex]->insertValidationError(&row, &column);
         if (!error.isEmpty()) {
-            resultTabs_->setCurrentIndex(resultIndex);
-            QTableView* table = resultTables_.value(resultIndex);
-            QSortFilterProxyModel* proxy = resultProxies_.value(resultIndex);
-            const QModelIndex visible = proxy->mapFromSource(
-                resultModels_[resultIndex]->index(row, column));
-            if (visible.isValid()) {
-                table->setCurrentIndex(visible);
-                table->scrollTo(visible);
-                table->edit(visible);
-            }
+            focusGridFailure(resultIndex, row, column, true);
             QMessageBox::warning(this, QStringLiteral("无法提交新增行"), error);
             return;
         }
@@ -2093,12 +2402,14 @@ void SqlDocumentWidget::commitTransaction() {
         }
         const QString summary = QStringLiteral(
             "将原子提交以下网格变更：\n\n新增：%1 行\n修改：%2 行\n删除：%3 行"
-            "\n\n任一行失败时整批回滚。")
+            "\n\n写入失败时将尝试回滚当前会话事务，包括已有的未提交修改。")
             .arg(inserted).arg(updated).arg(deleted);
         if (QMessageBox::warning(this, QStringLiteral("确认提交网格变更"), summary,
                 QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Ok) {
             return;
         }
+        gridSavePending_ = true;
+        updateActions();
         QMetaObject::invokeMethod(session_, [session = session_, changes]() {
             session->applyChanges(changes);
         }, Qt::QueuedConnection);
@@ -2106,9 +2417,9 @@ void SqlDocumentWidget::commitTransaction() {
 }
 
 void SqlDocumentWidget::rollbackTransaction() {
-    if (lobFileDialog_) return;
-    rollbackGridAfterTransaction_ = hasGridChanges();
-    if (databaseTransactionPending_) {
+    if (isBusy() || importInProgress_) return;
+    rollbackGridAfterTransaction_ = hasGridChanges() || gridRollbackUnconfirmed_;
+    if (isConnected() && (databaseTransactionPending_ || gridRollbackUnconfirmed_)) {
         QMetaObject::invokeMethod(session_, &DpiSession::rollback, Qt::QueuedConnection);
         return;
     }
@@ -2137,6 +2448,7 @@ void SqlDocumentWidget::handleState(SessionState state, const QString& detail) {
     }
     appendSessionEvent(QStringLiteral("状态"), detail);
     if (state == SessionState::Disconnected) {
+        gridSavePending_ = false;
         LanguageServerClient::instance()->bindSqlEditor(editor_, {}, true);
         databaseTransactionPending_ = false;
         serverOutputEnabled_ = false;
@@ -2159,7 +2471,7 @@ void SqlDocumentWidget::handleBatch(QueryBatch batch) {
     const qsizetype batchRowCount = batch.rows.size();
     qint64 totalRows = 0;
     const int statementResultIndex = batch.resultIndex;
-    const int resultIndex = visibleResultIndex(batch);
+    const int resultIndex = qMin(visibleResultIndex(batch), static_cast<int>(resultModels_.size()));
     if (executingStatementQueue_) {
         queuedNextResultOffset_ = std::max(
             queuedNextResultOffset_, statementResultIndex + queuedResultOffset_ + 1);
@@ -2184,6 +2496,17 @@ void SqlDocumentWidget::handleBatch(QueryBatch batch) {
             ResultEditContext editContext = std::move(batch.editContext);
             const ResultExecutionContext execution = identified
                 ? executionContexts_.value(batch.identity.executionId) : ResultExecutionContext{};
+            const QString sqlTitle = (identified ? execution.sourceSql : lastExecutedSql_).simplified();
+            QString title = QStringLiteral("查询 %1").arg(resultIndex + 1);
+            if (!sqlTitle.isEmpty()) title += QStringLiteral(" · ") + fontMetrics().elidedText(sqlTitle, Qt::ElideRight, 170);
+            resultTabs_->widget(resultIndex)->setProperty("queryTitle", title);
+            resultTabs_->setTabText(resultIndex, title);
+            resultTabs_->setTabToolTip(resultIndex, sqlTitle);
+            resultTabs_->setCurrentIndex(resultIndex);
+            outputTabs_->setTabVisible(kResultsTab, true);
+            outputTabs_->setCurrentIndex(kResultsTab);
+            if (pendingOutputPage_ >= 0) pendingOutputPage_ = kResultsTab;
+            syncQueryNavigation();
             const EditableQueryTarget executionTarget =
                 EditableQuery::analyze(identified ? execution.sourceSql : lastExecutedSql_, profile_.user);
             if (editContext.editable && !executionTarget.forUpdate) {
@@ -2288,17 +2611,16 @@ void SqlDocumentWidget::handleBatch(QueryBatch batch) {
 
     if (batch.query) {
         executionHasQueryResults_ = true;
-        if (outputRevealAvailable_ && pendingOutputPage_ < 0) resultTabs_->setCurrentIndex(resultIndex);
-        revealOutput(0);
+        revealOutput(kResultsTab);
     }
-    resultTabs_->tabBar()->setVisible(resultTabs_->count() > 1);
+
     setStatistic(QStringLiteral("结果 %1").arg(resultIndex + 1),
         batch.query
             ? QStringLiteral("本批 %1 行，累计 %2 行，%3 ms")
                 .arg(batchRowCount).arg(totalRows).arg(batch.elapsedMs)
             : QStringLiteral("影响 %1 行，%2 ms")
                 .arg(batch.affectedRows).arg(batch.elapsedMs));
-    outputTabs_->setTabText(0, QStringLiteral("结果（%1）").arg(resultModels_.size()));
+    outputTabs_->setTabText(kResultsTab, QStringLiteral("结果（%1）").arg(resultModels_.size()));
     updateActions();
     if (executingStatementQueue_ && batch.query && batch.hasMore) {
         // Leave this cursor at its page boundary. The worker parks it before
@@ -2310,37 +2632,270 @@ void SqlDocumentWidget::handleBatch(QueryBatch batch) {
     }
 }
 
-void SqlDocumentWidget::handlePlanBatch(QueryBatch batch) {
-    if (!batch.query) {
-        appendOutput(QStringLiteral("执行计划未返回查询数据。"));
-        outputTabs_->setTabText(1, QStringLiteral("消息 · 无执行计划"));
-        return;
-    }
-    if (planModel_->columnCount() == 0) {
-        planModel_->reset(batch.columns, batch.columnMetadata);
-    }
-    planModel_->append(std::move(batch.rows), std::move(batch.nullCells),
-        std::move(batch.typedRows));
+int SqlDocumentWidget::addPlanResultPage(const ResultSetIdentity& identity, int resultIndex) {
+    auto* table = new QTableView(planRawResults_);
+    table->setObjectName(QStringLiteral("executionPlanTable"));
+    table->setAccessibleName(QStringLiteral("数据库返回的执行计划"));
+    auto* model = new QueryResultModel(table);
+    auto* proxy = new QueryResultProxyModel(table);
+    proxy->setSourceModel(model);
+    table->setModel(proxy);
+    table->setAlternatingRowColors(true);
+    table->setSortingEnabled(true);
+    table->sortByColumn(-1, Qt::AscendingOrder);
+    table->setWordWrap(false);
+    table->horizontalHeader()->setSectionsMovable(true);
+    TableCopySupport::install(table);
+    planResults_.append({identity, resultIndex, model, table});
+    planRawResults_->addWidget(table);
+    const int index = planTabs_->addTab(QStringLiteral("计划 %1").arg(planResults_.size()));
+    if (planResults_.size() == 1) { planModel_ = model; planTable_ = table; }
+    return index;
+}
+
+void SqlDocumentWidget::selectPlanResultPage(int index) {
+    if (index < 0 || index >= planResults_.size()) return;
+    planModel_ = planResults_[index].model;
+    planTable_ = planResults_[index].table;
+    planRawResults_->setCurrentWidget(planTable_);
     rebuildPlanTree();
-    planTable_->resizeColumnsToContents();
-    for (int column = 0; column < planModel_->columnCount(); ++column) {
-        planTable_->setColumnWidth(column,
-            qBound(100, planTable_->columnWidth(column) + 12, 480));
+    updatePlanView();
+}
+
+void SqlDocumentWidget::updatePlanView() {
+    switch (planView_) {
+    case PlanView::Table:
+        planViews_->setCurrentWidget(planModel_->rowCount() != 0 && planTree_->topLevelItemCount() == 0
+            ? static_cast<QWidget*>(planRawResults_) : planTree_);
+        break;
+    case PlanView::Graph:
+        rebuildPlanGraph();
+        planViews_->setCurrentWidget(planGraph_);
+        break;
+    case PlanView::Text:
+        static_cast<PlanTextView*>(planText_)->setPlanText(planDisplayText(), planModel_->columnCount() == 1);
+        planViews_->setCurrentWidget(planText_);
+        break;
+    case PlanView::Raw:
+        planViews_->setCurrentWidget(planRawResults_);
+        break;
     }
-    outputTabs_->setTabText(2, QStringLiteral("执行计划（%1）").arg(planModel_->rowCount()));
-    appendOutput(QStringLiteral("执行计划：已加载 %1 行真实计划数据。")
-        .arg(planModel_->totalRowsSeen()));
+}
+
+QString SqlDocumentWidget::planDisplayText() const {
+    const int rows = planModel_->rowCount();
+    const int columns = planModel_->columnCount();
+    if (rows == 0) return {};
+
+    QStringList lines;
+    lines.reserve(rows + 1);
+    if (columns > 1) lines.append(planModel_->columns().join(QLatin1Char('\t')));
+    for (int row = 0; row < rows; ++row) {
+        QStringList cells;
+        cells.reserve(columns);
+        for (int column = 0; column < columns; ++column) {
+            const QModelIndex index = planModel_->index(row, column);
+            QString value = planModel_->data(index, Qt::EditRole).toString();
+            if (columns > 1) {
+                if (planModel_->data(index, QueryResultModel::NullValueRole).toBool()) {
+                    value = QStringLiteral("NULL");
+                } else {
+                    value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+                    value.replace(QLatin1Char('\t'), QStringLiteral("\\t"));
+                    value.replace(QLatin1Char('\r'), QStringLiteral("\\r"));
+                    value.replace(QLatin1Char('\n'), QStringLiteral("\\n"));
+                }
+            }
+            cells.append(value);
+        }
+        lines.append(cells.join(QLatin1Char('\t')));
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
+void SqlDocumentWidget::rebuildPlanGraph() {
+    auto* scene = planGraph_->scene();
+    scene->clear();
+    const auto colors = planGraph_->palette();
+    const QPen border(colors.color(QPalette::Mid));
+    const QPen connector(colors.color(QPalette::Text));
+    const QBrush fill = colors.alternateBase();
+    const QBrush ink = colors.text();
+    const QFont body = planGraph_->font();
+    QFont title = body;
+    title.setBold(true);
+    const QFontMetrics bodyMetrics(body);
+    const QFontMetrics titleMetrics(title);
+    const int nodeWidth = qMax(280, bodyMetrics.averageCharWidth() * 40);
+    const int nodeHeight = titleMetrics.height() + bodyMetrics.height() + 16;
+    constexpr int margin = 12;
+    constexpr int indent = 36;
+    constexpr int rowGap = 12;
+    int row = 0;
+    QHash<const QTreeWidgetItem*, QRectF> boxes;
+    QTreeWidgetItemIterator item(planTree_);
+    while (*item != nullptr) {
+        const auto* node = *item;
+        const auto parent = boxes.constFind(node->parent());
+        const QRectF box(parent == boxes.cend() ? margin : parent->left() + indent,
+            margin + qreal(row) * (nodeHeight + rowGap), nodeWidth, nodeHeight);
+        if (parent != boxes.cend()) {
+            const qreal branchX = parent->left() + margin;
+            const qreal centerY = box.center().y();
+            QPainterPath path(QPointF(branchX, parent->bottom()));
+            path.lineTo(branchX, centerY);
+            path.lineTo(box.left(), centerY);
+            path.moveTo(box.left() - 5, centerY - 4);
+            path.lineTo(box.left(), centerY);
+            path.lineTo(box.left() - 5, centerY + 4);
+            scene->addPath(path, connector)->setZValue(-1);
+        }
+        boxes.insert(node, box);
+        auto* card = scene->addRect(box, border, fill);
+        card->setToolTip(QStringLiteral("<p style=\"white-space:pre-wrap\">%1</p>")
+            .arg(node->toolTip(0).toHtmlEscaped()));
+        auto* name = new QGraphicsSimpleTextItem(
+            titleMetrics.elidedText(node->text(0), Qt::ElideRight, nodeWidth - 20), card);
+        name->setFont(title);
+        name->setBrush(ink);
+        name->setPos(box.left() + 10, box.top() + 5);
+        const QString metrics = QStringLiteral("代价 %1   行数 %2   字节 %3")
+            .arg(node->text(2).isEmpty() ? QStringLiteral("—") : node->text(2),
+                node->text(3).isEmpty() ? QStringLiteral("—") : node->text(3),
+                node->text(4).isEmpty() ? QStringLiteral("—") : node->text(4));
+        auto* details = new QGraphicsSimpleTextItem(
+            bodyMetrics.elidedText(metrics, Qt::ElideRight, nodeWidth - 20), card);
+        details->setFont(body);
+        details->setBrush(ink);
+        details->setPos(box.left() + 10, box.top() + titleMetrics.height() + 7);
+        ++row;
+        ++item;
+    }
+    if (row == 0 && planModel_->rowCount() > 0) {
+        auto* notice = scene->addSimpleText(QStringLiteral("未识别到计划算子，可切换到文本显示或原始结果。"), body);
+        notice->setBrush(ink);
+        notice->setPos(margin, margin);
+    }
+    const QRectF bounds = scene->itemsBoundingRect().adjusted(-margin, -margin, margin, margin);
+    scene->setSceneRect(bounds);
+    planGraph_->horizontalScrollBar()->setValue(planGraph_->horizontalScrollBar()->minimum());
+    planGraph_->verticalScrollBar()->setValue(planGraph_->verticalScrollBar()->minimum());
+}
+
+void SqlDocumentWidget::resetPlanResults() {
+    const QSignalBlocker blocker(planTabs_);
+    for (int index = planResults_.size() - 1; index > 0; --index) {
+        QWidget* page = planResults_[index].table;
+        planTabs_->removeTab(index);
+        planRawResults_->removeWidget(page);
+        planResults_.removeAt(index);
+        delete page;
+    }
+    planText_->clear();
+    planGraph_->scene()->clear();
+    planGraph_->scene()->setSceneRect(QRectF());
+    planGraph_->resetTransform();
+    planResults_[0].identity = {};
+    planResults_[0].resultIndex = 0;
+    planResults_[0].model->reset({});
+    planTabs_->setTabText(0, QStringLiteral("计划 1"));
+    planTabs_->setTabToolTip(0, {});
+    planTabs_->setCurrentIndex(0);
+    selectPlanResultPage(0);
+}
+
+qint64 SqlDocumentWidget::planRowsForExecution(quint64 executionId) const {
+    qint64 rows = 0;
+    for (const auto& page : planResults_)
+        if (page.identity.executionId == executionId) rows += page.model->rowCount();
+    return rows;
+}
+
+void SqlDocumentWidget::handlePlanBatch(QueryBatch batch) {
+    if (!acceptsBatch(batch) || !batch.query || batch.rows.isEmpty()) return;
+    int index = -1;
+    for (int i = 0; i < planResults_.size(); ++i) {
+        const auto& page = planResults_[i];
+        if (page.identity.matches(batch.identity) && page.resultIndex == batch.resultIndex
+                && (page.model->columnCount() == 0 || page.model->columns() == batch.columns)) {
+            index = i; break;
+        }
+    }
+    if (index < 0 && planResults_.size() == 1 && planResults_[0].model->rowCount() == 0) {
+        index = 0;
+        planResults_[0].identity = batch.identity;
+        planResults_[0].resultIndex = batch.resultIndex;
+    }
+    if (index < 0) index = addPlanResultPage(batch.identity, batch.resultIndex);
+    auto* model = planResults_[index].model;
+    if (model->columnCount() == 0) model->reset(batch.columns, batch.columnMetadata);
+    model->append(std::move(batch.rows), std::move(batch.nullCells), std::move(batch.typedRows));
+    {
+        const QSignalBlocker blocker(planTabs_);
+        planTabs_->setCurrentIndex(index);
+    }
+    selectPlanResultPage(index);
+    planTable_->resizeColumnsToContents();
+    for (int column = 0; column < model->columnCount(); ++column)
+        planTable_->setColumnWidth(column, qBound(100, planTable_->columnWidth(column) + 12, 480));
+    planTabs_->setTabText(index, QStringLiteral("计划 %1（%2 行）").arg(index + 1).arg(model->rowCount()));
+    planTabs_->setTabToolTip(index, executionContexts_.value(batch.identity.executionId).sourceSql);
+    outputTabs_->setTabVisible(kPlanTab, true);
+    outputTabs_->setTabText(kPlanTab, QStringLiteral("执行计划（%1）").arg(planResults_.size()));
+    outputTabs_->setCurrentIndex(kPlanTab);
+    setOutputExpanded(true);
+    appendOutput(QStringLiteral("执行计划 %1：已加载 %2 行数据库返回的计划。")
+        .arg(index + 1).arg(model->totalRowsSeen()));
     updateActions();
 }
 
 void SqlDocumentWidget::rebuildPlanTree() {
     planTree_->clear();
     if (planModel_->rowCount() == 0) return;
+
+    QStringList rawLines;
+    rawLines.reserve(planModel_->rowCount());
+    for (int row = 0; row < planModel_->rowCount(); ++row) {
+        const QString firstCell = planModel_->data(
+            planModel_->index(row, 0), Qt::EditRole).toString();
+        if (!firstCell.isEmpty()) rawLines.append(firstCell);
+    }
+    const QVector<DmExecutionPlan::PlanNode> dmNodes = DmExecutionPlan::parseLines(rawLines);
+    if (!dmNodes.isEmpty()) {
+        QVector<QTreeWidgetItem*> depthStack;
+        for (const auto& node : dmNodes) {
+            const QString label = node.lineNumber > 0
+                ? QStringLiteral("%1  %2").arg(node.lineNumber).arg(node.name) : node.name;
+            auto* item = new QTreeWidgetItem({
+                label, node.extraInfo, node.cost, node.rows, node.bytes, node.description
+            });
+            for (int col : {2, 3, 4}) item->setTextAlignment(col, Qt::AlignRight | Qt::AlignVCenter);
+            const QString tooltip = QStringLiteral("%1名称：%2\n描述：%3\n代价：%4｜行数：%5｜字节数：%6%7")
+                .arg(node.lineNumber > 0 ? QStringLiteral("序号：%1\n").arg(node.lineNumber) : QString(),
+                    node.name, node.description, node.cost, node.rows, node.bytes,
+                    node.extraInfo.isEmpty() ? QString() : QStringLiteral("\n附加信息：%1").arg(node.extraInfo));
+            for (int column = 0; column < 6; ++column) item->setToolTip(column, tooltip);
+            QTreeWidgetItem* parent = (node.depth > 0 && node.depth - 1 < depthStack.size())
+                ? depthStack.at(node.depth - 1) : nullptr;
+            if (parent != nullptr) parent->addChild(item);
+            else planTree_->addTopLevelItem(item);
+            if (depthStack.size() > node.depth) depthStack.resize(node.depth);
+            depthStack.append(item);
+        }
+        planTree_->expandAll();
+        planTree_->resizeColumnToContents(0);
+        planTree_->setColumnWidth(0, qBound(180, planTree_->columnWidth(0) + 20, 320));
+        planTree_->setColumnWidth(1, 300);
+        for (int col : {2, 3, 4, 5}) planTree_->resizeColumnToContents(col);
+        return;
+    }
+
     QMap<QString, int> columns;
     for (int column = 0; column < planModel_->columnCount(); ++column) {
         columns.insert(planModel_->headerData(
-            column, Qt::Horizontal, Qt::DisplayRole).toString().trimmed().toUpper(), column);
+            column, Qt::Horizontal, QueryResultModel::ColumnNameRole).toString().trimmed().toUpper(), column);
     }
+    if (columns.size() == 1 && columns.contains(QStringLiteral("EXECUTION_PLAN"))) return;
     auto firstColumn = [&columns](const QStringList& names) {
         for (const QString& name : names) {
             if (columns.contains(name)) return columns.value(name);
@@ -2351,15 +2906,17 @@ void SqlDocumentWidget::rebuildPlanTree() {
         QStringLiteral("OPERATOR"), QStringLiteral("PLAN"), QStringLiteral("QUERY_PLAN"),
         QStringLiteral("EXECUTION_PLAN")});
     const int objectColumn = firstColumn({QStringLiteral("OBJECT_NAME"),
-        QStringLiteral("TABLE_NAME"), QStringLiteral("NAME")});
+        QStringLiteral("TABLE_NAME"), QStringLiteral("TAB_NAME"), QStringLiteral("NAME")});
     const int rowsColumn = firstColumn({QStringLiteral("ROWS"),
-        QStringLiteral("CARDINALITY"), QStringLiteral("EST_ROWS")});
+        QStringLiteral("CARDINALITY"), QStringLiteral("EST_ROWS"), QStringLiteral("ROW_NUMS")});
     const int costColumn = firstColumn({QStringLiteral("COST"), QStringLiteral("EST_COST")});
-    const int idColumn = firstColumn({QStringLiteral("ID"), QStringLiteral("PLAN_ID")});
+    const int bytesColumn = firstColumn({QStringLiteral("BYTES"), QStringLiteral("EST_BYTES")});
+    const int idColumn = firstColumn({QStringLiteral("ID"), QStringLiteral("NODE_ID")});
     const int parentColumn = firstColumn({QStringLiteral("PARENT_ID"), QStringLiteral("PID")});
-    const int depthColumn = firstColumn({QStringLiteral("DEPTH"), QStringLiteral("LEVEL")});
+    const int depthColumn = firstColumn({QStringLiteral("DEPTH"), QStringLiteral("LEVEL"), QStringLiteral("LEVEL_ID")});
+    if (operationColumn < 0) return;
     QMap<QString, QTreeWidgetItem*> byId;
-    QVector<QTreeWidgetItem*> depthStack;
+    QVector<QPair<int, QTreeWidgetItem*>> depthStack;
     for (int row = 0; row < planModel_->rowCount(); ++row) {
         auto textAt = [this, row](int column) {
             return column < 0 ? QString()
@@ -2375,36 +2932,40 @@ void SqlDocumentWidget::rebuildPlanTree() {
                 }
             }
         }
-        int depth = depthColumn >= 0 ? textAt(depthColumn).toInt() : 0;
-        if (depthColumn < 0 && operationColumn >= 0) {
-            const qsizetype leading = operation.size() - operation.trimmed().size();
-            depth = static_cast<int>(leading / 2);
+        int depth = 0;
+        if (depthColumn >= 0) {
+            depth = textAt(depthColumn).toInt();
+        } else {
+            while (depth < operation.size() && operation.at(depth).isSpace()) ++depth;
         }
         operation = operation.trimmed();
-        auto* item = new QTreeWidgetItem({operation, textAt(objectColumn),
-            textAt(rowsColumn), textAt(costColumn)});
+        const QString extra = textAt(objectColumn);
+        auto* item = new QTreeWidgetItem({operation, extra,
+            textAt(costColumn), textAt(rowsColumn), textAt(bytesColumn),
+            DmExecutionPlan::operatorDescription(operation, extra)});
+        for (int col : {2, 3, 4}) item->setTextAlignment(col, Qt::AlignRight | Qt::AlignVCenter);
         QStringList details;
         for (int column = 0; column < planModel_->columnCount(); ++column) {
             details.append(QStringLiteral("%1: %2").arg(
                 planModel_->headerData(column, Qt::Horizontal, Qt::DisplayRole).toString(),
                 textAt(column)));
         }
-        for (int column = 0; column < 4; ++column) {
+        for (int column = 0; column < 6; ++column) {
             item->setToolTip(column, details.join(QLatin1Char('\n')));
         }
         QTreeWidgetItem* parent = nullptr;
-        if (parentColumn >= 0) parent = byId.value(textAt(parentColumn));
-        if (parent == nullptr && depth > 0 && depth - 1 < depthStack.size()) {
-            parent = depthStack.at(depth - 1);
-        }
+        const QString parentId = textAt(parentColumn);
+        if (!parentId.isEmpty()) parent = byId.value(parentId);
+        while (!depthStack.isEmpty() && depthStack.last().first >= depth) depthStack.removeLast();
+        if (parent == nullptr && !depthStack.isEmpty()) parent = depthStack.last().second;
         if (parent != nullptr) parent->addChild(item);
         else planTree_->addTopLevelItem(item);
-        if (idColumn >= 0) byId.insert(textAt(idColumn), item);
-        if (depthStack.size() > depth) depthStack.resize(depth);
-        depthStack.append(item);
+        const QString id = textAt(idColumn);
+        if (!id.isEmpty()) byId.insert(id, item);
+        depthStack.append({depth, item});
     }
     planTree_->expandAll();
-    for (int column = 0; column < 4; ++column) {
+    for (int column = 0; column < 6; ++column) {
         planTree_->resizeColumnToContents(column);
     }
 }
@@ -2433,9 +2994,12 @@ void SqlDocumentWidget::handleError(const SessionError& error) {
                 .arg(error.executionId));
         return;
     }
+    if (error.gridSaveError) gridSavePending_ = false;
+    rollbackGridAfterTransaction_ = false;
+    if (error.gridRollbackUnconfirmed) gridRollbackUnconfirmed_ = true;
     executionFeedbackTimer_->stop();
     outputSummary_ = QStringLiteral("%1：%2")
-        .arg(error.category == QStringLiteral("Cancelled") ? QStringLiteral("已取消") : QStringLiteral("执行失败"), error.message);
+        .arg(error.category == QStringLiteral("Cancelled") ? QStringLiteral("已取消") : QStringLiteral("执行失败"), error.message.section(QLatin1Char('\n'), 0, 0));
     updateContextLabels();
     std::fill(resultPendingNextPage_.begin(), resultPendingNextPage_.end(), false);
     std::fill(resultPendingTargetRows_.begin(), resultPendingTargetRows_.end(), 0);
@@ -2458,11 +3022,20 @@ void SqlDocumentWidget::handleError(const SessionError& error) {
                      .arg(error.category)
                      .arg(error.code)
                      .arg(error.message, error.recovery));
+    for (const auto& detail : error.diagnostics) {
+        QStringList position;
+        if (detail.row > 0) position << QStringLiteral("行 %1").arg(detail.row);
+        if (detail.column > 0) position << QStringLiteral("列 %1").arg(detail.column);
+        if (!position.isEmpty()) appendOutput(QStringLiteral("DPI 诊断 %1：%2")
+            .arg(detail.code).arg(position.join(QStringLiteral("，"))));
+    }
+    if (!error.diagnosticsComplete) appendOutput(QStringLiteral("驱动诊断未完整读取。"));
     if (DbaDiagnostics::isLockConflictError(error.message)) {
         emit lockDiagnosisRequested(lastExecutedSql_, error.message);
     }
     const QVector<RuntimeErrorFrame> frames = RuntimeErrorParser::parse(error.message);
     runtimeErrors_->setRowCount(frames.size());
+    outputTabs_->setTabVisible(kErrorsTab, !frames.isEmpty());
     for (int row = 0; row < frames.size(); ++row) {
         const RuntimeErrorFrame& frame = frames.at(row);
         const QStringList cells{frame.schema, frame.objectName, frame.objectType,
@@ -2474,13 +3047,15 @@ void SqlDocumentWidget::handleError(const SessionError& error) {
             runtimeErrors_->setItem(row, column, item);
         }
     }
-    outputTabs_->setTabText(1, QStringLiteral("消息 · 错误"));
-    revealOutput(1);
+    outputTabs_->setTabText(kMessagesTab, QStringLiteral("消息 · 错误"));
+    revealOutput(kMessagesTab);
     static const QRegularExpression location(
         QStringLiteral("(?:line|第)\\s*(\\d+)\\s*(?:,|行)?\\s*(?:column|第|列)?\\s*(\\d+)?"),
         QRegularExpression::CaseInsensitiveOption);
     const auto match = location.match(error.message);
-    if (frames.isEmpty() && match.hasMatch()) {
+    if (error.failedGridRow >= 0) {
+        focusGridFailure(error.failedGridResult, error.failedGridRow, 0);
+    } else if (frames.isEmpty() && match.hasMatch()) {
         const int line = qMax(1, match.captured(1).toInt());
         const int column = qMax(1, match.captured(2).toInt());
         int driverOffset = 0;
@@ -2508,12 +3083,12 @@ void SqlDocumentWidget::handleError(const SessionError& error) {
 void SqlDocumentWidget::handleExecutionFinished(const QString& sql, const QString& operation,
     qint64 elapsedMs, qint64 rows, bool success, int errorCode, const QString& error,
     bool isPlan, quint64 executionId, quint64 sessionEpoch, const QString& failureDetail) {
-    if (!isPlan && executionId == 0 && (sessionEpoch_ != 0 || activeExecutionId_ != 0)) {
+    if (executionId == 0 && (sessionEpoch_ != 0 || activeExecutionId_ != 0)) {
         appendSessionEvent(QStringLiteral("执行完成已忽略"),
             QStringLiteral("没有执行身份的完成事件不能结束活动执行。"));
         return;
     }
-    if (!isPlan && executionId != 0
+    if (executionId != 0
             && (sessionEpoch != sessionEpoch_ || executionId != activeExecutionId_
                 || !executionContexts_.contains(executionId))) {
         appendSessionEvent(QStringLiteral("执行完成已忽略"),
@@ -2522,25 +3097,44 @@ void SqlDocumentWidget::handleExecutionFinished(const QString& sql, const QStrin
         return;
     }
     executionFeedbackTimer_->stop();
-    revealOutput(isPlan ? 2 : success ? (executionHasQueryResults_ ? 0 : 1) : 1);
+    const qint64 planRows = planRowsForExecution(executionId);
+    const bool missingPlan = success && isPlan && planRows == 0;
+    if (missingPlan) {
+        appendOutput(QStringLiteral("EXPLAIN 已结束，驱动未返回执行计划文本或结果集。"));
+        outputTabs_->setTabText(kMessagesTab, QStringLiteral("消息 · 无执行计划"));
+        syncQueryNavigation();
+    }
+    const bool hasQueuedSuccessor = executingStatementQueue_
+        && queuedStatementIndex_ + 1 < queuedStatements_.size();
+    // A completed CALL or DML in the middle of a batch must leave automatic
+    // reveal available for a later SELECT. Its diagnostics still go to Messages.
+    if (!success || isPlan || !hasQueuedSuccessor) {
+        int page = kMessagesTab;
+        if (success && isPlan && planRows > 0) page = kPlanTab;
+        if (success && !isPlan && executionHasQueryResults_) page = kResultsTab;
+        revealOutput(page);
+    }
     appendSessionEvent(QStringLiteral("执行完成"),
         QStringLiteral("%1｜%2 ms｜%3 行")
-            .arg(success ? QStringLiteral("成功") : QStringLiteral("失败"))
+            .arg(missingPlan ? QStringLiteral("未返回执行计划")
+                             : success ? QStringLiteral("成功") : QStringLiteral("失败"))
             .arg(elapsedMs).arg(rows));
-    outputSummary_ = QStringLiteral("%1 · %2 行 · %3 ms")
-        .arg(success ? QStringLiteral("执行完成") : QStringLiteral("执行失败")).arg(rows).arg(elapsedMs);
+    outputSummary_ = missingPlan ? QStringLiteral("未返回执行计划")
+        : QStringLiteral("%1 · %2 行 · %3 ms")
+            .arg(success ? QStringLiteral("执行完成") : QStringLiteral("执行失败")).arg(rows).arg(elapsedMs);
     if (success && !isPlan && EditableQuery::analyze(sql, profile_.user).forUpdate
             && (actualIdentity_.instanceMode.compare(QStringLiteral("STANDBY"), Qt::CaseInsensitive) == 0
                 || actualIdentity_.databaseRole.compare(QStringLiteral("STANDBY"), Qt::CaseInsensitive) == 0)) {
         outputSummary_ += QStringLiteral(" · 备库 FOR UPDATE 未加锁");
-        outputTabs_->setTabText(1, QStringLiteral("消息 · 备库提示"));
+        outputTabs_->setTabText(kMessagesTab, QStringLiteral("消息 · 备库提示"));
     }
     updateContextLabels();
     setStatistic(QStringLiteral("执行类型"),
         isPlan ? QStringLiteral("执行计划") : (operation.isEmpty() ? QStringLiteral("SQL") : operation));
     setStatistic(QStringLiteral("总耗时"), QStringLiteral("%1 ms").arg(elapsedMs));
     setStatistic(QStringLiteral("返回／影响行数"), QString::number(rows));
-    setStatistic(QStringLiteral("状态"), success ? QStringLiteral("成功") : QStringLiteral("失败"));
+    setStatistic(QStringLiteral("状态"), missingPlan ? QStringLiteral("未返回执行计划")
+        : success ? QStringLiteral("成功") : QStringLiteral("失败"));
     setStatistic(QStringLiteral("完成时间"),
         QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
     setStatistic(QStringLiteral("数据库 I/O"),
@@ -2565,7 +3159,6 @@ void SqlDocumentWidget::handleExecutionFinished(const QString& sql, const QStrin
         executionContexts_.remove(executionId);
         if (activeExecutionId_ == executionId) activeExecutionId_ = 0;
     }
-    if (isPlan) return;
     if (!executingStatementQueue_) return;
     if (!success) {
         appendOutput(QStringLiteral("批量执行：语句 %1 失败，剩余语句未执行。")
@@ -2868,25 +3461,26 @@ QueryResultModel* SqlDocumentWidget::modelForResult(
                 model->setDisplayPreset(static_cast<QueryResultModel::DisplayPreset>(
                     displayPreset->currentData().toInt()));
             });
-        const int pageIndex = resultModels_.size();
-        connect(filter, &QLineEdit::textChanged, this, [this, pageIndex]() {
-            resultCurrentPages_[pageIndex] = 0;
-            applyResultPage(pageIndex);
-        });
+        // A fixed result can move to a different position when the next
+        // execution removes earlier results. Resolve its index at interaction time.
+        const auto resetResultPage = [this, page]() {
+            const int index = resultTabs_->indexOf(page);
+            if (index < 0) return;
+            resultCurrentPages_[index] = 0;
+            applyResultPage(index);
+        };
+        connect(filter, &QLineEdit::textChanged, this, resetResultPage);
         connect(table->horizontalHeader(), &QHeaderView::sortIndicatorChanged, this,
-            [this, pageIndex](int, Qt::SortOrder) {
-                // A new order starts at the first visible page.  Keeping the old page
-                // number would make the grid appear to lose the top of a newly sorted set.
-                resultCurrentPages_[pageIndex] = 0;
-                applyResultPage(pageIndex);
-            });
+            resetResultPage);
         connect(addRow, &QToolButton::clicked, this,
-            [this, table, model, proxy, filter, pageIndex]() {
+            [this, page, table, model, proxy, filter]() {
+            const int index = resultTabs_->indexOf(page);
+            if (index < 0) return;
             filter->clear();
             const int row = model->addRow();
-            resultCurrentPages_[pageIndex] =
+            resultCurrentPages_[index] =
                 qMax(0, (proxy->rowCount() - 1) / resultPageSize());
-            applyResultPage(pageIndex);
+            applyResultPage(index);
             const QModelIndex visible = proxy->mapFromSource(model->index(row, 0));
             if (visible.isValid()) {
                 table->setCurrentIndex(visible);
@@ -2947,9 +3541,10 @@ QueryResultModel* SqlDocumentWidget::modelForResult(
                     // execution.  It never recreates a cursor, transaction lock, or edit rights.
                     resultStates_[index].fixedSnapshot = false;
                     model->makeReadOnly(QStringLiteral("已取消固定；原快照仍只读，下一次执行会清除它。"));
-                    resultTabs_->setTabText(index, QStringLiteral("结果 %1").arg(index + 1));
+                    resultTabs_->setTabText(index, page->property("queryTitle").toString());
                     pinResult->setText(QStringLiteral("固定结果"));
                 }
+                syncQueryNavigation();
                 page->setPinned(checked);
                 page->setEditState(model->isEditable(), model->hasChanges(),
                     model->editReason());
@@ -3008,7 +3603,7 @@ void SqlDocumentWidget::fitFirstBatchColumns(int resultIndex) {
 }
 
 void SqlDocumentWidget::updateResultSummary() {
-    resultTabs_->tabBar()->setVisible(resultTabs_->count() > 1);
+
     const int index = resultTabs_->currentIndex();
     QueryResultModel* model = resultModels_.value(index);
     const auto* pane = resultPanes_.value(index);
@@ -3054,7 +3649,7 @@ void SqlDocumentWidget::updateResultSummary() {
     const bool filtered = !resultFilters_.value(index)->text().isEmpty();
     const qint64 cachedFirst = model->firstRowNumber() - 1;
     const int minimumPage = filtered ? 0 : static_cast<int>(cachedFirst / pageSize);
-    const qint64 availableRows = filtered ? filteredRows : rows;
+    const qint64 availableRows = filteredRows + (filtered ? 0 : cachedFirst);
     const int maximumPage = qMax(minimumPage,
         static_cast<int>(qMax<qint64>(0, availableRows - 1) / pageSize));
     const int visiblePage = qBound(minimumPage, page, maximumPage);
@@ -3096,7 +3691,7 @@ void SqlDocumentWidget::updateResultSummary() {
     previousPageButton_->setEnabled(visiblePage > minimumPage);
     const bool hasLoadedNext = static_cast<qint64>(visiblePage + 1) * pageSize < availableRows;
     loadMoreButton_->setEnabled(hasLoadedNext
-        && !isBusy() && !model->hasChanges() && !resultPendingNextPage_.value(index));
+        && !isBusy() && !resultPendingNextPage_.value(index));
     continueReadingButton_->setEnabled(hasMore && !isBusy() && !model->hasChanges()
         && !cache.limitReached && !resultPendingNextPage_.value(index));
     continueReadingButton_->setToolTip(model->hasChanges()
@@ -3114,6 +3709,37 @@ int SqlDocumentWidget::resultPageSize() const {
     return ok && pageSize > 0 ? pageSize : 200;
 }
 
+void SqlDocumentWidget::focusGridFailure(int resultIndex, int sourceRow, int column, bool edit) {
+    auto* model = resultModels_.value(resultIndex);
+    if (!model || !model->index(sourceRow, column).isValid()) return;
+    auto* pane = resultPanes_.at(resultIndex);
+    auto* proxy = resultProxies_.at(resultIndex);
+    auto* filter = resultFilters_.at(resultIndex);
+    auto* table = resultTables_.at(resultIndex);
+    pane->setTransposed(false);
+    const QModelIndex source = model->index(sourceRow, column);
+    QModelIndex visible = proxy->mapFromSource(source);
+    if (!visible.isValid() && !filter->text().isEmpty()) {
+        filter->clear();
+        visible = proxy->mapFromSource(source);
+        appendOutput(QStringLiteral("已清除当前结果筛选，以显示失败记录。"));
+    }
+    if (!visible.isValid()) return;
+    pendingOutputPage_ = -1;
+    splitter_->widget(1)->show();
+    outputTabs_->setCurrentIndex(kResultsTab);
+    resultTabs_->setCurrentIndex(resultIndex);
+    setOutputExpanded(true);
+    const qint64 offset = filter->text().isEmpty() ? model->firstRowNumber() - 1 : 0;
+    resultCurrentPages_[resultIndex] = static_cast<int>((offset + visible.row()) / resultPageSize());
+    applyResultPage(resultIndex);
+    if (edit && table->isColumnHidden(column)) table->showColumn(column);
+    table->selectRow(visible.row());
+    table->selectionModel()->setCurrentIndex(visible, QItemSelectionModel::NoUpdate);
+    table->scrollTo(visible, QAbstractItemView::PositionAtCenter);
+    if (edit) table->edit(visible);
+}
+
 void SqlDocumentWidget::applyResultPage(int resultIndex) {
     QTableView* table = resultTables_.value(resultIndex);
     QSortFilterProxyModel* proxy = resultProxies_.value(resultIndex);
@@ -3126,7 +3752,7 @@ void SqlDocumentWidget::applyResultPage(int resultIndex) {
     const bool filtered = !resultFilters_.value(resultIndex)->text().isEmpty();
     const qint64 cachedFirst = model->firstRowNumber() - 1;
     const int minimumPage = filtered ? 0 : static_cast<int>(cachedFirst / pageSize);
-    const qint64 availableRows = filtered ? proxy->rowCount() : model->totalRowsSeen();
+    const qint64 availableRows = proxy->rowCount() + (filtered ? 0 : model->firstRowNumber() - 1);
     const int maximumPage = qMax(minimumPage,
         static_cast<int>(qMax<qint64>(0, availableRows - 1) / pageSize));
     resultCurrentPages_[resultIndex] =
@@ -3145,7 +3771,7 @@ void SqlDocumentWidget::applyResultPage(int resultIndex) {
 }
 
 void SqlDocumentWidget::beginExecutionFeedback(const QString& sql, bool isPlan) {
-    outputTabs_->setTabText(1, QStringLiteral("消息"));
+    outputTabs_->setTabText(kMessagesTab, QStringLiteral("消息"));
     const QString role = !actualIdentity_.instanceMode.isEmpty() ? actualIdentity_.instanceMode
         : !actualIdentity_.databaseRole.isEmpty() ? actualIdentity_.databaseRole : QStringLiteral("未确认");
     appendOutput(QStringLiteral("当前 SQL 窗口 · 节点：%1 · 角色：%2。切换应用主连接不改变此窗口连接。")
@@ -3155,7 +3781,7 @@ void SqlDocumentWidget::beginExecutionFeedback(const QString& sql, bool isPlan) 
         || actualIdentity_.databaseRole.compare(QStringLiteral("STANDBY"), Qt::CaseInsensitive) == 0;
     if (!isPlan && standby && EditableQuery::analyze(sql, profile_.user).forUpdate) {
         appendOutput(QStringLiteral("警告：当前 SQL 窗口连接备库。达梦数据守护备库会忽略 FOR UPDATE，不能据此取得预期行锁；需要行锁时请将此窗口连接到主库。"));
-        revealOutput(1);
+        revealOutput(kMessagesTab);
     }
     executionFeedbackClock_.start(); nextWaitNoticeMs_ = 30'000;
     executionFeedbackTimer_->start();
@@ -3170,7 +3796,7 @@ void SqlDocumentWidget::updateExecutionFeedback(qint64 elapsedMs) {
             .arg(elapsed / 1000).arg(DpiSession::globalExecutionTimeoutSeconds() == 0
                 ? QStringLiteral("不限时") : QStringLiteral("%1 秒").arg(DpiSession::globalExecutionTimeoutSeconds())));
         nextWaitNoticeMs_ = elapsed + 60'000;
-        revealOutput(1);
+        revealOutput(kMessagesTab);
     }
     updateContextLabels();
 }
@@ -3230,15 +3856,17 @@ void SqlDocumentWidget::appendScriptOutput(const QString& text) {
     const bool follow = previous >= scroll->maximum() - 2;
     scriptOutput_->appendPlainText(text);
     if (!follow) scroll->setValue(previous);
+    appendOutput(text);
 }
 
 void SqlDocumentWidget::resetExecutionOutput(bool executionStarting) {
+    resetPlanResults();
     outputRevealAvailable_ = executionStarting;
     executionHasQueryResults_ = false;
-    outputTabs_->setTabText(0, QStringLiteral("结果"));
-    outputTabs_->setTabText(2, QStringLiteral("执行计划"));
+    outputTabs_->setTabText(kResultsTab, QStringLiteral("结果"));
+    outputTabs_->setTabText(kPlanTab, QStringLiteral("执行计划"));
     pendingOutputPage_ = -1;
-    outputTabs_->setTabText(1, QStringLiteral("消息"));
+    outputTabs_->setTabText(kMessagesTab, QStringLiteral("消息"));
     if (resultMoreMenu_) resultMoreMenu_->clear();
     if (executionStarting) historyResultSummary_.clear();
     const QSignalBlocker blocker(resultTabs_);
@@ -3278,6 +3906,12 @@ void SqlDocumentWidget::resetExecutionOutput(bool executionStarting) {
     scriptOutput_->setPlainText(QStringLiteral("本次执行尚无脚本输出。"));
     statistics_->setRowCount(0);
     runtimeErrors_->setRowCount(0);
+    outputTabs_->setTabVisible(kResultsTab, resultTabs_->count() > 0);
+    outputTabs_->setTabVisible(kPlanTab, false);
+    outputTabs_->setTabVisible(kErrorsTab, false);
+    if (executionStarting || !outputTabs_->isTabVisible(outputTabs_->currentIndex())) {
+        outputTabs_->setCurrentIndex(kMessagesTab);
+    }
     loadMoreButton_->setEnabled(false);
     resultSummaryLabel_->setText(resultModels_.isEmpty()
         ? QStringLiteral("尚无结果") : QStringLiteral("已保留 %1 个固定结果")
@@ -3285,6 +3919,7 @@ void SqlDocumentWidget::resetExecutionOutput(bool executionStarting) {
     loadStateLabel_->setText(resultModels_.isEmpty()
         ? QStringLiteral("执行 SQL 后在此查看结果") : QStringLiteral("固定结果为只读快照"));
     if (!resultModels_.isEmpty()) resultTabs_->setCurrentIndex(0);
+    syncQueryNavigation();
     updateResultSummary();
     if (executionStarting) {
         appendOutput(QStringLiteral("开始执行 SQL。"));
@@ -3294,7 +3929,7 @@ void SqlDocumentWidget::resetExecutionOutput(bool executionStarting) {
 void SqlDocumentWidget::updateActions() {
     updateEditorHistoryActions();
     const bool connected = state_ == SessionState::Connected;
-    const bool busy = !lobFileDialog_.isNull() || (executingStatementQueue_ && queuedStatements_.size() > 1)
+    const bool busy = gridSavePending_ || !lobFileDialog_.isNull() || (executingStatementQueue_ && queuedStatements_.size() > 1)
         || state_ == SessionState::Connecting
         || state_ == SessionState::Executing
         || state_ == SessionState::Cancelling;
@@ -3303,8 +3938,8 @@ void SqlDocumentWidget::updateActions() {
     executePlanAction_->setEnabled(connected && !busy);
     stopAction_->setEnabled(canCancel());
     const bool pendingWork = hasPendingTransaction();
-    commitAction_->setEnabled(connected && pendingWork && !busy);
-    rollbackAction_->setEnabled(connected && pendingWork && !busy);
+    commitAction_->setEnabled(connected && pendingWork && !busy && !importInProgress_ && !gridRollbackUnconfirmed_);
+    rollbackAction_->setEnabled((connected || hasGridChanges()) && pendingWork && !busy && !importInProgress_);
     commitAction_->setText(hasGridChanges() ? QStringLiteral("保存并提交")
                                             : QStringLiteral("提交"));
     rollbackAction_->setText(hasGridChanges() ? QStringLiteral("撤销并回滚")
@@ -3329,7 +3964,7 @@ void SqlDocumentWidget::updateActions() {
                 model != nullptr ? model->editReason() : QString{});
         }
         if (QTableView* table = resultTables_.value(index)) {
-            table->setEnabled(!exportPreparing_ && lobFileDialog_.isNull());
+            table->setEnabled(!gridSavePending_ && !exportPreparing_ && lobFileDialog_.isNull());
             const auto* pane = resultPanes_.value(index);
             const bool gridEditable = editable && (pane == nullptr || !pane->isTransposed());
             if (table->property("editableResult").toBool() != gridEditable) {
@@ -3533,7 +4168,7 @@ bool SqlDocumentWidget::isConnected() const {
 SessionState SqlDocumentWidget::sessionState() const { return state_; }
 
 bool SqlDocumentWidget::isBusy() const {
-    return !lobFileDialog_.isNull() || exportPreparing_ || (executingStatementQueue_ && queuedStatements_.size() > 1)
+    return gridSavePending_ || !lobFileDialog_.isNull() || exportPreparing_ || (executingStatementQueue_ && queuedStatements_.size() > 1)
         || state_ == SessionState::Connecting
         || state_ == SessionState::Executing
         || state_ == SessionState::Cancelling;
@@ -3545,7 +4180,7 @@ bool SqlDocumentWidget::canCancel() const {
 }
 
 bool SqlDocumentWidget::hasPendingTransaction() const {
-    return hasDatabaseTransaction() || hasGridChanges();
+    return hasDatabaseTransaction() || hasGridChanges() || (isConnected() && gridRollbackUnconfirmed_);
 }
 
 bool SqlDocumentWidget::hasDatabaseTransaction() const {
@@ -3603,7 +4238,9 @@ QString SqlDocumentWidget::activityDisplay() const {
 
 QString SqlDocumentWidget::transactionDisplay() const {
     QStringList states;
-    if (transactionOutcomeUnknown_) {
+    if (gridRollbackUnconfirmed_) {
+        states.append(QStringLiteral("网格回滚结果未知，需核对"));
+    } else if (transactionOutcomeUnknown_) {
         states.append(QStringLiteral("执行结果未知，需核对"));
     } else if (transactionSessionInvalid_) {
         states.append(QStringLiteral("原会话事务已失效"));
@@ -3663,6 +4300,14 @@ void SqlDocumentWidget::setOutputExpanded(bool expanded) {
     if (expanded && !splitter_->widget(0)->isHidden()) splitter_->setSizes(splitSizes_);
 }
 
+void SqlDocumentWidget::rememberOutputSplitSizes() {
+    if (!outputExpanded_ || !splitter_->widget(0)->isVisible() || !splitter_->widget(1)->isVisible()) return;
+    const QList<int> sizes = splitter_->sizes();
+    if (sizes.size() != 2 || sizes.at(0) <= 0 || sizes.at(1) <= outputHeader_->sizeHint().height()) return;
+    splitSizes_ = OutputSplitSettings::normalizedSizes(sizes);
+    OutputSplitSettings::rememberSizes(QStringLiteral("sqlWindow/outputSplitSizes"), splitSizes_);
+}
+
 void SqlDocumentWidget::applyOutputEditorPercent(int percent) {
     splitSizes_ = OutputSplitSettings::sizesForPercent(percent);
     if (outputExpanded_ && !splitter_->widget(0)->isHidden()
@@ -3679,7 +4324,7 @@ void SqlDocumentWidget::showResultsOnly() {
     splitter_->widget(0)->hide();
     splitter_->widget(1)->show();
     setOutputExpanded(true);
-    outputTabs_->setCurrentIndex(0);
+    outputTabs_->setCurrentIndex(outputTabs_->isTabVisible(kResultsTab) ? kResultsTab : kMessagesTab);
 }
 
 void SqlDocumentWidget::showSplitView() {
@@ -3756,6 +4401,23 @@ void SqlDocumentWidget::showExecutionHistory(const OperationLogRecord& record) {
     emit fileStateChanged();
 }
 
+void SqlDocumentWidget::syncQueryNavigation() {
+    const QSignalBlocker blocker(queryNavigation_);
+    const int page = outputTabs_->currentIndex();
+    const int queryCount = resultTabs_->count();
+    const int count = 1 + queryCount + (page >= kPlanTab ? 1 : 0);
+    while (queryNavigation_->count() > count) queryNavigation_->removeTab(queryNavigation_->count() - 1);
+    while (queryNavigation_->count() < count) queryNavigation_->addTab(QString());
+    queryNavigation_->setTabText(0, outputTabs_->tabText(kMessagesTab));
+    for (int i = 0; i < queryCount; ++i) {
+        queryNavigation_->setTabText(i + 1, resultTabs_->tabText(i));
+        queryNavigation_->setTabToolTip(i + 1, resultTabs_->tabToolTip(i));
+    }
+    if (page >= kPlanTab) queryNavigation_->setTabText(count - 1, outputTabs_->tabText(page));
+    queryNavigation_->setCurrentIndex(page == kResultsTab ? resultTabs_->currentIndex() + 1
+        : page >= kPlanTab ? count - 1 : 0);
+}
+
 void SqlDocumentWidget::revealOutput(int page) {
     if (!outputRevealAvailable_) return;
     if (!isVisible()) { if (pendingOutputPage_ < 0) pendingOutputPage_ = page; return; }
@@ -3766,6 +4428,10 @@ void SqlDocumentWidget::revealOutput(int page) {
 }
 
 bool SqlDocumentWidget::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == planGraph_ && planView_ == PlanView::Graph
+        && (event->type() == QEvent::PaletteChange || event->type() == QEvent::FontChange)) {
+        rebuildPlanGraph();
+    }
     if (watched == this && event->type() == QEvent::Show && pendingOutputPage_ >= 0)
         QTimer::singleShot(0, this, [this]() { if (pendingOutputPage_ >= 0) revealOutput(pendingOutputPage_); });
     if (watched == outputHeader_ && !outputExpanded_
@@ -3776,6 +4442,16 @@ bool SqlDocumentWidget::eventFilter(QObject* watched, QEvent* event) {
     if (watched == splitter_->handle(1) && event->type() == QEvent::MouseButtonDblClick) {
         // Keep the handle reachable after rapid clicks while resizing.
         return true;
+    }
+    if (watched == splitter_->handle(1) && outputExpanded_ && event->type() == QEvent::KeyPress) {
+        const auto* key = static_cast<QKeyEvent*>(event);
+        if (key->modifiers() == Qt::NoModifier && (key->key() == Qt::Key_Up || key->key() == Qt::Key_Down)) {
+            const int step = qMax(1, fontMetrics().height() / 2) * (key->key() == Qt::Key_Up ? -1 : 1);
+            const auto sizes = splitter_->sizes();
+            splitter_->setSizes({qMax(1, sizes.first() + step), qMax(1, sizes.last() - step)});
+            rememberOutputSplitSizes();
+            return true;
+        }
     }
     return QWidget::eventFilter(watched, event);
 }
@@ -3877,15 +4553,18 @@ bool SqlDocumentWidget::hasUsableLayout() const {
             QStringLiteral("ratio=%1").arg(QString::number(editorRatio, 'f', 2)))
         && report(QStringLiteral("outputTabsExists"), outputTabs_ != nullptr)
         && report(QStringLiteral("outputTabsCount"), outputTabs_ != nullptr && outputTabs_->count() == 7)
-        && report(QStringLiteral("outputTabsTab1"), outputTabs_ != nullptr && outputTabs_->tabText(1).startsWith(QStringLiteral("消息")))
-        && report(QStringLiteral("outputTabsTab2"), outputTabs_ != nullptr && outputTabs_->tabText(2).startsWith(QStringLiteral("执行计划")))
-        && report(QStringLiteral("outputTabsTab3"), outputTabs_ != nullptr && outputTabs_->tabText(3) == QStringLiteral("脚本输出"))
-        && report(QStringLiteral("outputTabsTab4"), outputTabs_ != nullptr && outputTabs_->tabText(4) == QStringLiteral("统计"))
-        && report(QStringLiteral("outputTabsTab5"), outputTabs_ != nullptr && outputTabs_->tabText(5) == QStringLiteral("会话"))
-        && report(QStringLiteral("outputTabsTab6"), outputTabs_ != nullptr && outputTabs_->tabText(6) == QStringLiteral("错误堆栈"))
+        && report(QStringLiteral("outputTabsTab0"), outputTabs_ != nullptr && outputTabs_->tabText(kMessagesTab).startsWith(QStringLiteral("消息")) && outputTabs_->isTabVisible(kMessagesTab))
+        && report(QStringLiteral("outputTabsTab1"), outputTabs_ != nullptr && outputTabs_->tabText(kResultsTab).startsWith(QStringLiteral("结果")))
+        && report(QStringLiteral("outputTabsTab2"), outputTabs_ != nullptr && outputTabs_->tabText(kPlanTab).startsWith(QStringLiteral("执行计划")))
+        && report(QStringLiteral("outputTabsTab3"), outputTabs_ != nullptr && outputTabs_->tabText(kScriptOutputTab) == QStringLiteral("脚本输出"))
+        && report(QStringLiteral("outputTabsTab4"), outputTabs_ != nullptr && outputTabs_->tabText(kStatisticsTab) == QStringLiteral("统计"))
+        && report(QStringLiteral("outputTabsTab5"), outputTabs_ != nullptr && outputTabs_->tabText(kSessionTab) == QStringLiteral("会话"))
+        && report(QStringLiteral("outputTabsTab6"), outputTabs_ != nullptr && outputTabs_->tabText(kErrorsTab) == QStringLiteral("错误堆栈"))
         && report(QStringLiteral("outputVisibility"), outputTabs_ != nullptr
             && outputTabs_->isVisible() == outputExpanded_ && outputToggle_ != nullptr)
-        && report(QStringLiteral("resultTabsExists"), resultTabs_ != nullptr)
+        && report(QStringLiteral("flatQueryNavigation"), queryNavigation_ && resultTabs_
+            && resultTabs_->tabBar()->isHidden() && outputTabs_->tabBar()->isHidden()
+            && queryNavigation_->tabText(0) == QStringLiteral("消息"))
         && report(QStringLiteral("resultControlBarExists"),
             findChild<QWidget*>(QStringLiteral("resultControlBar")) != nullptr)
         && report(QStringLiteral("resultActionsReachable"), exportAction_ != nullptr

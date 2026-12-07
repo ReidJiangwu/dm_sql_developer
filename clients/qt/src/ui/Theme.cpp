@@ -30,8 +30,54 @@
 #include <QStyleHints>
 #include <QToolButton>
 #include <QTabBar>
+#include <optional>
+
+#ifdef Q_OS_WIN
+#include <QAbstractNativeEventFilter>
+#include <QPointer>
+#include <QTimer>
+#include <qt_windows.h>
+#endif
 
 namespace {
+
+std::optional<QPalette> contrastPalette;
+
+#ifdef Q_OS_WIN
+std::optional<QPalette> windowsContrastPalette() {
+    HIGHCONTRASTW state{};
+    state.cbSize = sizeof(state);
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, state.cbSize, &state, 0)
+            || !(state.dwFlags & HCF_HIGHCONTRASTON)) return std::nullopt;
+    const auto systemColor = [](int role) {
+        const COLORREF rgb = GetSysColor(role);
+        return QColor(GetRValue(rgb), GetGValue(rgb), GetBValue(rgb));
+    };
+    return Theme::HighContrast::palette(systemColor(COLOR_WINDOW), systemColor(COLOR_WINDOWTEXT),
+        systemColor(COLOR_HIGHLIGHT), systemColor(COLOR_HIGHLIGHTTEXT),
+        systemColor(COLOR_GRAYTEXT), systemColor(COLOR_HOTLIGHT));
+}
+
+class ContrastChangeFilter final : public QObject, public QAbstractNativeEventFilter {
+public:
+    using QObject::QObject;
+    ThemeMode requestedMode = ThemeMode::System;
+    bool nativeEventFilter(const QByteArray& eventType, void* message, qintptr*) override {
+        if (eventType != "windows_generic_MSG" && eventType != "windows_dispatcher_MSG") return false;
+        const auto id = static_cast<const MSG*>(message)->message;
+        if (!pending_ && (id == WM_SYSCOLORCHANGE || id == WM_SETTINGCHANGE || id == WM_THEMECHANGED)) {
+            pending_ = true;
+            QTimer::singleShot(0, this, [this] {
+                pending_ = false;
+                if (windowsContrastPalette() != contrastPalette) Theme::apply(*qApp, requestedMode);
+            });
+        }
+        return false;
+    }
+private:
+    bool pending_ = false;
+};
+#endif
 
 // Load the fonts available in this edition without installing system fonts.
 void loadApplicationFonts() {
@@ -98,7 +144,7 @@ public:
             QPainter* painter, const QWidget* widget = nullptr) const override {
         // The stylesheet supplies the keyboard focus border on buttons/tabs.
         // Suppress the native dotted rectangle, keeping focus on other controls.
-        if (element == PE_FrameFocusRect && widget
+        if (element == PE_FrameFocusRect && !contrastPalette && widget
                 && (qobject_cast<const QAbstractButton*>(widget) || qobject_cast<const QTabBar*>(widget))) return;
         if (element != PE_IndicatorArrowDown && element != PE_IndicatorArrowUp
                 && element != PE_IndicatorArrowLeft && element != PE_IndicatorArrowRight) {
@@ -283,6 +329,10 @@ struct Colors {
     QString syntaxSymbol;
     QString syntaxCustom;
     QString progressFill;
+    QString menuBar;
+    QString menuText;
+    QString menuActive;
+    QString inputBorder;
 };
 
 Colors colorsForTheme(bool dark) {
@@ -290,19 +340,23 @@ Colors colorsForTheme(bool dark) {
     // component should use a semantic role rather than introduce a local hex.
     return dark
         ? Colors{
-            "#1C1C1E", "#2C2C2E", "#242426", "#F5F5F7", "#AEAEB2",
-            "#48484A", "#0A84FF", "#FF453A", "#003A70", "#FF9F0A",
-            "#FF9F0A", "#4A2F00", "#4A1117", "#0A84FF", "#1C1C1E",
-            "#30D158", "#123D22", "#64D2FF", "#123B4A", "#242426",
-            "#1C1C1E", "#2C2C2E", "#2C2C2E", "#242426", "#2C2C2E",
-            "#64D2FF", "#87B78B", "#F2B66D", "#64D2FF", "#AEAEB2", "#64D2FF", "#244D78"}
+            "#18242D", "#222F39", "#1D2A34", "#E5EEF2", "#ABBEC8",
+            "#415461", "#75D6BD", "#FF453A", "#25483F", "#FF9F0A",
+            "#FF9F0A", "#4A2F00", "#4A1117", "#75D6BD", "#102820",
+            "#80CEAA", "#123D22", "#64D2FF", "#123B4A", "#1B2832",
+            "#18242D", "#293843", "#22313D", "#18242D", "#222F39",
+            "#85BFF0", "#87B78B", "#F2B66D", "#64D2FF", "#AEAEB2",
+            "#64D2FF", "#315C50", "#14212A", "#E5EEF2", "#354F5C",
+            "#748C99"}
         : Colors{
-            "#F6F8FA", "#FFFFFF", "#F6F8FA", "#243247", "#5F6E82",
-            "#E3E8EE", "#2B65D9", "#C83532", "#EDF3FF", "#8A5300",
-            "#8A5300", "#FFF3E8", "#FDEBED", "#2B65D9", "#FFFFFF",
-            "#16794A", "#EBF7F1", "#2B65D9", "#EDF3FF", "#F6F8FA",
+            "#EEF2F5", "#FFFFFF", "#F2F5F7", "#192E3A", "#4D6471",
+            "#C8D4DB", "#076963", "#C83532", "#DCEFEB", "#8A5300",
+            "#8A5300", "#FFF3E8", "#FDEBED", "#076963", "#FFFFFF",
+            "#226246", "#EBF7F1", "#2B65D9", "#EDF3FF", "#EAF0F3",
             "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF",
-            "#2F5FC7", "#39704A", "#A43C26", "#2B65D9", "#5F6E82", "#2F5FC7", "#BDD1F2"};
+            "#235D98", "#39704A", "#A43C26", "#2B65D9", "#5F6E82",
+            "#2F5FC7", "#A7D7CA", "#192F40", "#F4F8FA", "#355261",
+            "#788C97"};
 }
 
 bool systemUsesDarkColors(const QApplication& application) {
@@ -332,10 +386,13 @@ QPalette createPalette(bool dark) {
     palette.setColor(QPalette::ToolTipText, QColor(colors.text));
     palette.setColor(QPalette::PlaceholderText, QColor(colors.textMuted));
 
+    palette.setColor(QPalette::Inactive, QPalette::Highlight, QColor(colors.focusSurface));
+    palette.setColor(QPalette::Inactive, QPalette::HighlightedText, QColor(colors.text));
+    palette.setColor(QPalette::Disabled, QPalette::HighlightedText, QColor(colors.textMuted));
     palette.setColor(QPalette::Disabled, QPalette::WindowText, QColor(colors.textMuted));
     palette.setColor(QPalette::Disabled, QPalette::Text, QColor(colors.textMuted));
     palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(colors.textMuted));
-    palette.setColor(QPalette::Disabled, QPalette::Highlight, QColor(colors.textMuted));
+    palette.setColor(QPalette::Disabled, QPalette::Highlight, QColor(colors.surfaceMuted));
     return palette;
 }
 
@@ -382,10 +439,14 @@ QString createStyleSheet(bool dark) {
             color: %4;
         }
         QMenuBar {
+            background: %27;
+            color: %28;
             border-bottom: 1px solid %6;
             padding: 2px 8px;
         }
         QMenuBar::item {
+            color: %28;
+            background: transparent;
             padding: 3px 8px;
             border-radius: 3px;
         }
@@ -406,9 +467,30 @@ QString createStyleSheet(bool dark) {
         QMenu::icon {
             padding-left: 4px;
         }
-        QMenuBar::item:selected, QMenu::item:selected {
+        QMenuBar::item:selected, QMenuBar::item:pressed {
+            background: %29;
+            color: %28;
+        }
+        QMenu::item:selected {
             background: %9;
             color: %4;
+        }
+        QMenu#connectionSelectorMenu {
+            background: %2;
+            border: 1px solid %6;
+            border-radius: 6px;
+            padding: 4px;
+        }
+        QTreeWidget#connectionSelectorTree {
+            background: %2;
+            color: %4;
+            border: 0;
+            outline: 0;
+        }
+        QTreeWidget#connectionSelectorTree::item {
+            min-height: 26px;
+            padding: 0 6px;
+            border-radius: 4px;
         }
         QToolBar {
             border: 0;
@@ -858,7 +940,7 @@ QString createStyleSheet(bool dark) {
             padding: 0 27px 0 8px;
             color: %4;
             background: %23;
-            border: 1px solid %6;
+            border: 1px solid %30;
             border-radius: 6px;
         }
         QComboBox:hover {
@@ -998,7 +1080,7 @@ QString createStyleSheet(bool dark) {
         QCheckBox::indicator {
             width: 14px;
             height: 14px;
-            border: 1px solid %6;
+            border: 1px solid %30;
             border-radius: 3px;
             background: %23;
         }
@@ -1039,7 +1121,7 @@ QString createStyleSheet(bool dark) {
         }
         QTabWidget#navigationTabs QTabBar::tab:selected {
             background: %21;
-            border-top-color: %7;
+            border-bottom-color: %7;
         }
         QTabWidget::pane {
             border: 0;
@@ -1056,7 +1138,7 @@ QString createStyleSheet(bool dark) {
             background: %3;
             color: %4;
             border: 0;
-            border-top: 2px solid transparent;
+            border-bottom: 2px solid transparent;
         }
         QTabBar::tab:disabled, QTabBar::tab:selected:disabled,
         QTabBar::tab:hover:disabled {
@@ -1089,7 +1171,7 @@ QString createStyleSheet(bool dark) {
         QTabBar::tab:selected {
             background: %2;
             color: %4;
-            border-top: 2px solid %7;
+            border-bottom: 2px solid %7;
         }
         QTabBar::tab:hover:!selected {
             color: %4;
@@ -1101,7 +1183,7 @@ QString createStyleSheet(bool dark) {
             padding: 0 10px 0 12px;
         }
         QTabBar#documentTabBar::close-button {
-            image: url(:/icons/close.svg);
+            image: url(:/theme/tab-close-@theme@.svg);
             width: 14px;
             height: 14px;
             margin-left: 5px;
@@ -1155,6 +1237,10 @@ QString createStyleSheet(bool dark) {
             selection-background-color: %16;
             selection-color: %17;
         }
+        QPlainTextEdit:!active, QTextEdit:!active, QTextBrowser:!active {
+            selection-background-color: %9;
+            selection-color: %4;
+        }
         QPlainTextEdit[logContent="true"], QTableView[logContent="true"] {
             font-family: "MesloLGS NF", "@fixedFontFamily@", "Noto Serif CJK SC";
             font-size: @logFontPx@px;
@@ -1199,7 +1285,7 @@ QString createStyleSheet(bool dark) {
         QLineEdit {
             min-height: 26px;
             padding: 0 8px;
-            border: 1px solid %6;
+            border: 1px solid %30;
             border-radius: 6px;
         }
         QSpinBox, QDoubleSpinBox, QDateTimeEdit, QKeySequenceEdit {
@@ -1207,7 +1293,7 @@ QString createStyleSheet(bool dark) {
             padding: 0 25px 0 8px;
             color: %4;
             background: %2;
-            border: 1px solid %6;
+            border: 1px solid %30;
             border-radius: 6px;
             selection-background-color: %9;
             selection-color: %4;
@@ -1266,8 +1352,12 @@ QString createStyleSheet(bool dark) {
             background: %9;
             color: %4;
         }
+        QAbstractItemView::item:selected:!active {
+            background: %3;
+            color: %4;
+        }
         QTreeWidget::item:hover:!selected, QListWidget::item:hover:!selected {
-            background: %9;
+            background: %3;
         }
         QHeaderView, QTableCornerButton::section {
             background: %3;
@@ -1285,7 +1375,8 @@ QString createStyleSheet(bool dark) {
             color: %5;
         }
         QLabel#menuVersionLabel {
-            color: %5;
+            color: %28;
+            background: transparent;
         }
         QLabel[dialogLead="true"] {
             color: %5;
@@ -1338,16 +1429,30 @@ QString createStyleSheet(bool dark) {
             font-weight: 700;
         }
         QLabel#environmentBanner {
+            background: %3;
+            color: %4;
             border-bottom: 1px solid %6;
             font-weight: 600;
         }
         QLabel#environmentBanner[environment="test"] {
-            color: %11;
-            background: %12;
+            border-left: 3px solid %10;
         }
         QLabel#environmentBanner[environment="production"] {
-            color: %8;
-            background: %13;
+            border-left: 3px solid %8;
+        }
+        QWidget#sqlBindPanel, QWidget#sqlOutputHeader {
+            background: %3;
+        }
+        QWidget#sqlBindPanel {
+            border-top: 1px solid %6;
+        }
+        QLabel#sqlBindHeading {
+            color: %4;
+            font-weight: 600;
+        }
+        QLabel#sqlBindStatus {
+            background: %3;
+            color: %5;
         }
         QLabel#resultSummary {
             background: %3;
@@ -1745,6 +1850,40 @@ QString createStyleSheet(bool dark) {
             background: %9;
             border-color: transparent;
         }
+        QToolBar[documentContext="true"] QPushButton[role="danger"]:enabled:hover,
+        QToolBar[secondaryToolBar="true"] QPushButton[role="danger"]:enabled:hover {
+            color: %4;
+            background: %13;
+            border-color: %8;
+        }
+        QToolBar[documentContext="true"] QPushButton[role="primary"]:enabled:hover,
+        QToolBar[secondaryToolBar="true"] QPushButton[role="primary"]:enabled:hover {
+            color: %4;
+            background: %9;
+            border-color: %7;
+        }
+        QToolBar[secondaryToolBar="true"] QPushButton[role="secondary"]:enabled {
+            color: %4;
+            background: %23;
+            border-color: %30;
+        }
+        QToolBar[secondaryToolBar="true"] QPushButton[role="secondary"]:enabled:hover,
+        QToolBar[secondaryToolBar="true"] QPushButton[role="secondary"]:enabled:focus {
+            background: %9;
+            border-color: %7;
+        }
+        QToolBar[secondaryToolBar="true"] QPushButton[queuedAction="true"]:disabled {
+            color: %11;
+            background: %12;
+            border-color: %10;
+        }
+        QLabel#testDebugStatus {
+            color: %5;
+            padding: 0 4px;
+        }
+        QLabel#testDebugStatus[statusKind="success"] { color: %14; font-weight: 600; }
+        QLabel#testDebugStatus[statusKind="waiting"] { color: %11; }
+        QLabel#testDebugStatus[statusKind="error"] { color: %8; font-weight: 600; }
         QToolButton[contextControl="true"] {
             background: %3;
             border-color: transparent;
@@ -1916,6 +2055,10 @@ QString createStyleSheet(bool dark) {
             border-color: %8;
             font-weight: 600;
         }
+        QToolBar[secondaryToolBar="true"] QPushButton[debugFinishPending="true"]:enabled,
+        QToolBar[secondaryToolBar="true"] QToolButton[debugFinishPending="true"]:enabled {
+            border: 1px solid %8;
+        }
         QMessageBox[unifiedPrompt="true"] QLabel {
             padding: 0;
         }
@@ -1963,7 +2106,7 @@ QString createStyleSheet(bool dark) {
             border-color: %8;
         }
         QStatusBar {
-            background: %3;
+            background: %20;
             border-top: 1px solid %6;
             min-height: 24px;
         }
@@ -2006,6 +2149,9 @@ QString createStyleSheet(bool dark) {
         QSplitter::handle:hover {
             background: %9;
         }
+        QSplitterHandle#sqlOutputSplitHandle:focus {
+            background: %7;
+        }
     )")
         .arg(colors.window, colors.surface, colors.surfaceMuted, colors.text,
              colors.textMuted, colors.border, colors.accent, colors.danger,
@@ -2015,7 +2161,7 @@ QString createStyleSheet(bool dark) {
              colors.selection, colors.selectionText, colors.info)
         .arg(colors.infoSurface, colors.sidebar, colors.content, colors.raised,
              colors.control, colors.editor, colors.result)
-        .arg(colors.progressFill)
+        .arg(colors.progressFill, colors.menuBar, colors.menuText, colors.menuActive, colors.inputBorder)
         .replace(QStringLiteral("@progress-height@"), QString::number(progressHeight))
         .replace(QStringLiteral("@theme@"), dark ? QStringLiteral("dark") : QStringLiteral("light"))
         .replace(QStringLiteral("@fixedFontFamily@"), QFontDatabase::systemFont(QFontDatabase::FixedFont).family())
@@ -2024,7 +2170,93 @@ QString createStyleSheet(bool dark) {
 
 }  // namespace
 
+QPalette Theme::HighContrast::palette(QColor background, QColor foreground, QColor highlight,
+        QColor highlightedText, QColor disabledText, QColor link) {
+    QPalette result(background);
+    for (auto role : {QPalette::Window, QPalette::Base, QPalette::AlternateBase, QPalette::Button,
+            QPalette::ToolTipBase, QPalette::Light, QPalette::Midlight})
+        result.setColor(role, background);
+    for (auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText, QPalette::ToolTipText,
+            QPalette::PlaceholderText, QPalette::Mid, QPalette::Dark, QPalette::Shadow})
+        result.setColor(role, foreground);
+    result.setColor(QPalette::Highlight, highlight);
+    result.setColor(QPalette::Accent, highlight);
+    result.setColor(QPalette::HighlightedText, highlightedText);
+    result.setColor(QPalette::BrightText, foreground);
+    result.setColor(QPalette::Link, link);
+    result.setColor(QPalette::LinkVisited, link);
+    for (auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText, QPalette::PlaceholderText})
+        result.setColor(QPalette::Disabled, role, disabledText);
+    return result;
+}
+
+QColor Theme::HighContrast::semanticColor(SemanticColor role, const QPalette& palette) {
+    switch (role) {
+    case SemanticColor::Window: case SemanticColor::Sidebar: case SemanticColor::Content:
+    case SemanticColor::Raised: case SemanticColor::Control: case SemanticColor::Editor:
+    case SemanticColor::Result: case SemanticColor::AccentSurface: case SemanticColor::SuccessSurface:
+    case SemanticColor::DangerSurface: case SemanticColor::WarningSurface: case SemanticColor::InfoSurface:
+        return palette.color(QPalette::Window);
+    case SemanticColor::Selection: case SemanticColor::ProgressFill:
+        return palette.color(QPalette::Highlight);
+    case SemanticColor::SelectionText:
+        return palette.color(QPalette::HighlightedText);
+    default:
+        return palette.color(QPalette::WindowText);
+    }
+}
+
+QString Theme::HighContrast::styleSheet(const QPalette& palette) {
+    // Leave native indicators and arrows intact. Use the user's exact foreground/background
+    // pairs even when the active contrast theme has an unconventional highlight colour.
+    return QStringLiteral(R"(
+        QMainWindow, QDialog, QMenu, QMenuBar, QToolBar, QStatusBar, QToolTip {
+            background-color: %1; color: %2;
+        }
+        QLineEdit, QAbstractSpinBox, QComboBox, QTextEdit, QPlainTextEdit,
+        QAbstractItemView, QHeaderView::section, QPushButton, QToolButton, QTabBar::tab {
+            background-color: %1; color: %2;
+            selection-background-color: %3; selection-color: %4;
+        }
+        QLineEdit, QAbstractSpinBox, QComboBox, QTextEdit, QPlainTextEdit {
+            border: 1px solid %2;
+        }
+        QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus, QTextEdit:focus,
+        QPlainTextEdit:focus, QAbstractItemView:focus, QPushButton:focus, QToolButton:focus {
+            border: 2px dashed %2;
+        }
+        QAbstractItemView::item:selected, QMenu::item:selected, QMenuBar::item:selected,
+        QTabBar::tab:selected {
+            background-color: %3; color: %4;
+        }
+        QTabBar::tab:selected { border-bottom: 2px solid %4; }
+        QLineEdit[invalidInput="true"], QLabel[callout="danger"], QWidget[statusKind="error"],
+        QPushButton[role="danger"]:enabled, QToolButton[role="danger"]:enabled {
+            border: 3px double %2;
+        }
+        QLineEdit[invalidInput="true"]:focus { border: 3px dashed %2; }
+        QLabel[callout="warning"] { border: 1px dashed %2; }
+        QLabel[callout="danger"], QLabel[callout="warning"] { color: %2; background: %1; }
+        QWidget:disabled, QMenu::item:disabled { color: %5; }
+        QToolBar[secondaryToolBar="true"] QPushButton[role="secondary"]:enabled { border: 1px solid %2; }
+        QToolBar[secondaryToolBar="true"] QPushButton[role="secondary"]:enabled:focus {
+            border: 2px dashed %2;
+        }
+        QToolBar[secondaryToolBar="true"] QPushButton[role="primary"]:enabled,
+        QToolBar[secondaryToolBar="true"] QPushButton[queuedAction="true"]:disabled {
+            background-color: %3; color: %4;
+        }
+    )").arg(palette.color(QPalette::Window).name(), palette.color(QPalette::WindowText).name(),
+        palette.color(QPalette::Highlight).name(), palette.color(QPalette::HighlightedText).name(),
+        palette.color(QPalette::Disabled, QPalette::Text).name());
+}
+
 void Theme::applyStartupAppearance(QWidget& widget) {
+    if (contrastPalette) {
+        widget.setPalette(*contrastPalette);
+        widget.setStyleSheet(HighContrast::styleSheet(*contrastPalette));
+        return;
+    }
     // Startup keeps its night palette in either workspace theme. Controls use
     // the same semantic colors and states as the shared workbench controls.
     const auto color = [](SemanticColor role) { return semanticColor(role, true).name(); };
@@ -2163,6 +2395,15 @@ void Theme::restoreWindowScaleState(QMainWindow& window, const QVariantMap& stat
 }
 
 void Theme::apply(QApplication& application, ThemeMode mode) {
+#ifdef Q_OS_WIN
+    static QPointer<ContrastChangeFilter> filter;
+    if (!filter) {
+        filter = new ContrastChangeFilter(&application);
+        application.installNativeEventFilter(filter);
+    }
+    filter->requestedMode = mode;
+    contrastPalette = windowsContrastPalette();
+#endif
     TextTransformMenu::install(application);
     loadApplicationFonts();
     QFont uiFont = application.font();
@@ -2190,9 +2431,10 @@ void Theme::apply(QApplication& application, ThemeMode mode) {
     }
     const bool dark = mode == ThemeMode::Dark
         || (mode == ThemeMode::System && systemUsesDarkColors(application));
-    application.setPalette(createPalette(dark));
-    if (MacDisplayScale::enabled()) RuntimeUiScale::get(application).setApplicationStyleSheet(createStyleSheet(dark));
-    else application.setStyleSheet(createStyleSheet(dark));
+    application.setPalette(contrastPalette ? *contrastPalette : createPalette(dark));
+    const QString sheet = contrastPalette ? HighContrast::styleSheet(*contrastPalette) : createStyleSheet(dark);
+    if (MacDisplayScale::enabled()) RuntimeUiScale::get(application).setApplicationStyleSheet(sheet);
+    else application.setStyleSheet(sheet);
 }
 
 QColor Theme::semanticColor(SemanticColor role, bool dark) {
@@ -2242,5 +2484,10 @@ QColor Theme::semanticColor(SemanticColor role, bool dark) {
 }
 
 QColor Theme::semanticColor(SemanticColor role, const QPalette& palette) {
+    if (contrastPalette) return HighContrast::semanticColor(role, *contrastPalette);
     return semanticColor(role, palette.color(QPalette::Base).lightness() < 128);
+}
+
+bool Theme::HighContrast::active() {
+    return contrastPalette.has_value();
 }

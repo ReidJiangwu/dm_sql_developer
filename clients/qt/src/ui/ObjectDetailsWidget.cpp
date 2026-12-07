@@ -769,7 +769,7 @@ void ObjectDetailsWidget::createTableChangeMenu(QWidget* parent, QHBoxLayout* he
         if ((!columnDrafts_.isEmpty() || !pendingPlan_.steps.isEmpty() || !columnComments_.isEmpty()
                 || objectComment_->toPlainText() != baselineComment_) && MessagePrompt::show(QMessageBox::Question, this,
                 QStringLiteral("取消编辑"), QStringLiteral("放弃未保存的结构修改？"), QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("放弃修改"), QStringLiteral("继续编辑"))
+            QStringLiteral("丢弃"), QStringLiteral("取消"))
                 != QMessageBox::Yes) return;
         pendingPlan_ = {};
         columnDrafts_.clear(); columnDraftPlans_.clear(); columnDraftUnits_.clear();
@@ -1138,7 +1138,7 @@ void ObjectDetailsWidget::createSequenceEditor(QWidget* parent, QHBoxLayout* hea
         plan.sequenceBaseline = sequenceBaseline_;
         if (MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("保存序列属性"), plan.migrationScript(),
                 QMessageBox::Save | QMessageBox::Cancel, QMessageBox::Cancel,
-            QStringLiteral("执行并保存"), QStringLiteral("取消保存")) != QMessageBox::Save) return;
+            QStringLiteral("保存"), QStringLiteral("取消")) != QMessageBox::Save) return;
         emit changeRequested(plan);
     });
 }
@@ -1847,7 +1847,7 @@ bool ObjectDetailsWidget::confirmClose() {
     return MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("未保存的结构修改"),
         QStringLiteral("关闭将丢弃本地修改，是否关闭？"), QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No,
-            QStringLiteral("放弃修改并关闭"), QStringLiteral("返回编辑")) == QMessageBox::Yes;
+            QStringLiteral("丢弃"), QStringLiteral("取消")) == QMessageBox::Yes;
 }
 
 void ObjectDetailsWidget::setApplying() {

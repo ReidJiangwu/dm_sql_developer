@@ -43,8 +43,10 @@ inline void constrainDialog(QDialog* dialog, QSize available = {}) {
         if (!dialog->screen()) return;
         available = dialog->screen()->availableGeometry().size();
     }
-    const QSize limit(qMax(240, available.width() - 64), qMax(180, available.height() - 64));
-    const int contentHeight = qMax(64, qMin(240, limit.height() / 3));
+    const QSize limit(qMax(360, available.width() - 64), qMax(240, available.height() - 64));
+    const int contentHeight = qMax(110, qMin(260, limit.height() / 3));
+    const int scrollMinWidth = qMax(280, qMin(440, limit.width() - 96));
+    bool addedScrollBody = false;
     for (auto* label : dialog->findChildren<QLabel*>()) {
         if (!label->isVisibleTo(dialog)) continue;
         if (label->objectName() == QStringLiteral("qt_msgboxex_icon_label")) continue;
@@ -55,24 +57,27 @@ inline void constrainDialog(QDialog* dialog, QSize available = {}) {
         scroll->setObjectName(QStringLiteral("promptScrollableBody"));
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setMinimumHeight(64);
+        scroll->setMinimumHeight(qMin(120, contentHeight));
         scroll->setMaximumHeight(contentHeight);
-        scroll->setMinimumWidth(0);
+        scroll->setMinimumWidth(scrollMinWidth);
         auto* old = dialog->layout() ? dialog->layout()->replaceWidget(label, scroll) : nullptr;
         if (!old) { delete scroll; continue; }
         delete old;
         auto* body = new QWidget(scroll);
         auto* bodyLayout = new QVBoxLayout(body);
-        bodyLayout->setContentsMargins(0, 0, 4, 0);
+        bodyLayout->setContentsMargins(0, 0, 8, 0);
         label->setProperty("promptScrollableBody", true);
         label->setWordWrap(true);
         label->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
         bodyLayout->addWidget(label);
         bodyLayout->addStretch();
         scroll->setWidget(body);
+        addedScrollBody = true;
     }
-    for (auto* scroll : dialog->findChildren<QScrollArea*>(QStringLiteral("promptScrollableBody")))
+    for (auto* scroll : dialog->findChildren<QScrollArea*>(QStringLiteral("promptScrollableBody"))) {
+        scroll->setMinimumWidth(scrollMinWidth);
         scroll->setMaximumHeight(contentHeight);
+    }
     if (qobject_cast<QMessageBox*>(dialog) || qobject_cast<QInputDialog*>(dialog)) {
         for (auto* details : dialog->findChildren<QTextEdit*>()) {
             details->setMinimumHeight(48);
@@ -94,7 +99,9 @@ inline void constrainDialog(QDialog* dialog, QSize available = {}) {
     if (dialog->layout()) dialog->layout()->setSizeConstraint(QLayout::SetNoConstraint);
     dialog->setMinimumSize(qMin(dialog->minimumWidth(), limit.width()), qMin(dialog->minimumHeight(), limit.height()));
     dialog->setMaximumSize(limit);
-    dialog->resize(dialog->size().boundedTo(limit));
+    if (addedScrollBody) dialog->adjustSize();
+    const QSize preferred = dialog->size().expandedTo(dialog->sizeHint());
+    dialog->resize(preferred.boundedTo(limit));
     if (dialog->screen()) {
         const QRect bounds = dialog->screen()->availableGeometry().adjusted(16, 16, -16, -16);
         QPoint position = dialog->pos();
@@ -108,7 +115,7 @@ inline QMessageBox::StandardButton show(QMessageBox::Icon icon, QWidget* parent,
         const QString& title, const QString& explanation,
         QMessageBox::StandardButtons buttons, QMessageBox::StandardButton defaultButton,
         const QString& acceptText, const QString& rejectText,
-        const QString& cancelText = QStringLiteral("取消操作")) {
+        const QString& cancelText = QStringLiteral("取消")) {
     QMessageBox prompt(icon, title, title, buttons, parent);
     prompt.setTextFormat(Qt::PlainText);
     prompt.setInformativeText(explanation);

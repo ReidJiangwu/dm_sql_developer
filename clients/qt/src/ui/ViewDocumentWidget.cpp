@@ -843,7 +843,7 @@ bool ViewDocumentWidget::confirmClose() {
     return MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("关闭视图"),
         QStringLiteral("视图存在未保存修改。确定放弃修改并关闭吗？"),
         QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel,
-            QStringLiteral("放弃修改并关闭"), QStringLiteral("继续编辑"))
+            QStringLiteral("丢弃"), QStringLiteral("取消"))
         == QMessageBox::Discard;
 }
 
@@ -860,7 +860,7 @@ bool ViewDocumentWidget::confirmRefresh() {
     const bool discard = MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("刷新视图"),
         QStringLiteral("刷新会放弃当前未保存修改。是否继续？"),
         QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel,
-            QStringLiteral("放弃修改并刷新"), QStringLiteral("继续编辑"))
+            QStringLiteral("丢弃"), QStringLiteral("取消"))
         == QMessageBox::Discard;
     discardOnReload_ = discard;
     return discard;
@@ -877,9 +877,7 @@ void ViewDocumentWidget::formatCurrent() {
 }
 
 void ViewDocumentWidget::requestObjectAtCursor() {
-    const QTextCursor cursor = source_->textCursor();
-    const QStringList parts = SqlEditor::objectReferenceAt(
-        source_->toPlainText(), cursor.position());
+    const QStringList parts = source_->objectReferenceAtPosition(-1, true, true);
     if (!parts.isEmpty()) emit objectDrillRequested(key_, parts);
 }
 
@@ -929,7 +927,7 @@ void ViewDocumentWidget::cancelEditing() {
         && MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("取消编辑"),
             QStringLiteral("确定放弃当前未保存修改吗？"),
             QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel,
-            QStringLiteral("放弃修改"), QStringLiteral("继续编辑"))
+            QStringLiteral("丢弃"), QStringLiteral("取消"))
             != QMessageBox::Discard) return;
     {
         const QSignalBlocker sourceBlocker(source_);
@@ -967,7 +965,7 @@ void ViewDocumentWidget::requestSave() {
     layout->addWidget(preview, 1);
     auto* buttons = new QDialogButtonBox(
         QDialogButtonBox::Save | QDialogButtonBox::Cancel, &confirmation);
-    buttons->button(QDialogButtonBox::Save)->setText(QStringLiteral("确认保存"));
+    buttons->button(QDialogButtonBox::Save)->setText(QStringLiteral("保存"));
     connect(buttons, &QDialogButtonBox::accepted, &confirmation, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &confirmation, &QDialog::reject);
     layout->addWidget(buttons);

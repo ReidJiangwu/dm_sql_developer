@@ -1,5 +1,6 @@
 #include "CommandButton.h"
 #include "SearchField.h"
+#include "SaveFileDialog.h"
 #include "InterfaceIcons.h"
 #include "MessagePrompt.h"
 #include "DbaDocumentWidget.h"
@@ -43,6 +44,7 @@
 #include <QMap>
 #include <QMenu>
 #include <QSettings>
+#include <QSaveFile>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPlainTextEdit>
@@ -60,6 +62,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWidgetAction>
@@ -69,6 +72,12 @@
 #include <functional>
 
 namespace {
+
+QString lockRecordKey(const LockWaitRecord& r) {
+    return QStringLiteral("%1:%2:%3:%4:%5:%6:%7")
+        .arg(r.blockerSessionId).arg(r.blockerSessionSeq).arg(r.blockerTransactionId)
+        .arg(r.waiterSessionId).arg(r.waiterSessionSeq).arg(r.waiterTransactionId).arg(r.tableId);
+}
 
 QIcon parameterStarIcon(const QPalette& palette) {
     QPixmap pixmap(18, 18); pixmap.fill(Qt::transparent);
@@ -271,6 +280,11 @@ public:
     }
 
 protected:
+    void showEvent(QShowEvent* event) override {
+        QGraphicsView::showEvent(event);
+        fitPendingContents();
+    }
+
     void wheelEvent(QWheelEvent* event) override {
         if (event->modifiers().testFlag(Qt::ControlModifier)) {
             const qreal factor = event->angleDelta().y() > 0 ? 1.15 : 1.0 / 1.15;
@@ -282,8 +296,20 @@ protected:
     }
 
 private:
+    void fitPendingContents() {
+        if (!fitPending_ || !isVisible()) return;
+        // A newly populated graph can still have the hidden stack page's
+        // initial viewport. Wait until the page and its splitter are laid out.
+        QTimer::singleShot(0, this, [this] {
+            if (!fitPending_ || !isVisible()) return;
+            fitPending_ = false;
+            fitContents();
+        });
+    }
+
     void rebuild() {
         scene_->clear();
+        fitPending_ = !records_.isEmpty();
         if (records_.isEmpty()) {
             QGraphicsTextItem* empty = scene_->addText(QStringLiteral("当前快照未发现等待。"));
             empty->setDefaultTextColor(palette().text().color());
@@ -358,8 +384,12 @@ private:
             if (!object.isEmpty()) label = object + QStringLiteral(" · ") + label;
             auto* edgeLabel = new QGraphicsTextItem(label, edgeItem);
             edgeLabel->setDefaultTextColor(palette().text().color());
-            edgeLabel->setPos(middle - edgeLabel->boundingRect().width() / 2,
-                (from.y() + to.y()) / 2 - 26);
+            edgeLabel->setToolTip(label);
+            const auto labelSize = edgeLabel->boundingRect().size();
+            const auto lineY = (from.y() + to.y()) / 2;
+            const auto labelY = qFuzzyCompare(from.y(), to.y())
+                ? lineY - nodeHeight / 2 - labelSize.height() - 3 : lineY - labelSize.height();
+            edgeLabel->setPos(middle - labelSize.width() / 2, labelY);
         }
 
         for (qint64 id : std::as_const(ids)) {
@@ -407,12 +437,13 @@ private:
             note->setPos(0, scene_->itemsBoundingRect().bottom() + 16);
         }
         scene_->setSceneRect(scene_->itemsBoundingRect().adjusted(-24, -24, 24, 24));
-        fitContents();
+        fitPendingContents();
     }
 
     QGraphicsScene* scene_ = nullptr;
     QVector<LockWaitRecord> records_;
     bool synchronizing_ = false;
+    bool fitPending_ = false;
 };
 
 namespace {
@@ -543,35 +574,22 @@ DbaDocumentWidget::DbaDocumentWidget(
 
     auto* sessionsPage = new QWidget(pages_);
     auto* sessionsLayout = new QVBoxLayout(sessionsPage);
-    sessionsLayout->setContentsMargins(8, 8, 8, 8);
-    sessionsLayout->setSpacing(6);
+    sessionsLayout->setContentsMargins(6, 4, 6, 6);
+    sessionsLayout->setSpacing(4);
     auto* sessionActions = new QToolBar(sessionsPage);
     sessionActions->setObjectName(QStringLiteral("sessionManagerActions"));
     sessionActions->setProperty("secondaryToolBar", true);
-    refreshSessions_ = CommandButton::refresh(sessionsPage, QStringLiteral("刷新会话"), QStringLiteral("会话"));
-    loadSessionSql_ = new QPushButton(QStringLiteral("完整 SQL"), sessionsPage);
+    refreshSessions_ = CommandButton::refresh(sessionsPage, QStringLiteral("刷新会话"), QStringLiteral("刷新"));
+    closeSession_ = new QPushButton(QStringLiteral("终止会话"), sessionsPage);
+    closeSession_->setObjectName(QStringLiteral("closeSessionButton"));
+    closeSession_->setProperty("role", QStringLiteral("danger"));
+    closeSession_->setToolTip(QStringLiteral("断开选中会话连接；未提交事务通常会回滚。"));
+    cancelSessionOperation_ = new QPushButton(QStringLiteral("取消操作"), sessionsPage);
+    cancelSessionOperation_->setObjectName(QStringLiteral("cancelSessionOperationButton"));
+    cancelSessionOperation_->setToolTip(QStringLiteral("只取消正在执行的操作，不主动断开连接。"));
     openSessionLocks_ = new QPushButton(QStringLiteral("锁等待"), sessionsPage);
-    sessionActionMenu_ = new QToolButton(sessionsPage);
-    sessionActionMenu_->setText(QStringLiteral("会话操作"));
-    sessionActionMenu_->setAccessibleName(QStringLiteral("选中会话操作菜单"));
-    sessionActionMenu_->setPopupMode(QToolButton::InstantPopup);
-    auto* sessionMenu = new QMenu(sessionActionMenu_);
-    copySessionSummary_ = sessionMenu->addAction(QStringLiteral("复制会话诊断摘要"));
-    copySessionSummary_->setToolTip(QStringLiteral(
-        "复制选中会话的身份、客户端、事务和当前／最近 SQL 摘要。"));
-    sessionMenu->addSeparator();
-    cancelSessionOperation_ = sessionMenu->addAction(QStringLiteral("取消操作"));
-    cancelSessionOperation_->setToolTip(QStringLiteral(
-        "只取消正在执行的操作，不主动断开连接。"));
-    sessionMenu->addSeparator();
-    closeSession_ = sessionMenu->addAction(QStringLiteral("终止会话…"));
-    closeSession_->setProperty("dangerAction", true);
-    closeSession_->setToolTip(QStringLiteral(
-        "断开目标连接；未提交事务通常会回滚。"));
-    sessionActionMenu_->setMenu(sessionMenu);
-    sessionActionMenu_->setProperty("menuButton", true);
     auto* sessionColumnsButton = new QToolButton(sessionsPage);
-    sessionColumnsButton->setText(QStringLiteral("选择列"));
+    sessionColumnsButton->setText(QStringLiteral("列"));
     sessionColumnsButton->setAccessibleName(QStringLiteral("选择会话表显示列"));
     sessionColumnsButton->setPopupMode(QToolButton::InstantPopup);
     auto* sessionColumnsMenu = new QMenu(sessionColumnsButton);
@@ -586,13 +604,12 @@ DbaDocumentWidget::DbaDocumentWidget(
     sessionRefreshInterval_->setCurrentIndex(2);
     sessionRefreshInterval_->setAccessibleName(QStringLiteral("会话自动刷新频率"));
     sessionActions->addWidget(refreshSessions_);
-    sessionActions->addWidget(loadSessionSql_);
+    sessionActions->addSeparator();
+    sessionActions->addWidget(closeSession_);
+    sessionActions->addWidget(cancelSessionOperation_);
+    sessionActions->addSeparator();
     sessionActions->addWidget(openSessionLocks_);
-    sessionActions->addSeparator();
-    sessionActions->addWidget(new QLabel(QStringLiteral("自动刷新："), sessionsPage));
     sessionActions->addWidget(sessionRefreshInterval_);
-    sessionActions->addSeparator();
-    sessionActions->addWidget(sessionActionMenu_);
     sessionActions->addWidget(sessionColumnsButton);
     sessionsLayout->addWidget(sessionActions);
 
@@ -606,7 +623,7 @@ DbaDocumentWidget::DbaDocumentWidget(
     sessionSummary_->setOpenExternalLinks(false);
     sessionSummary_->setWordWrap(true);
     sessionSummary_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    sessionSummary_->setContentsMargins(2, 4, 2, 4);
+    sessionSummary_->setContentsMargins(2, 2, 2, 2);
     sessionPresetFilter_ = new AdaptivePopupComboBox(sessionsPage);
     sessionPresetFilter_->setAccessibleName(QStringLiteral("会话快速筛选"));
     sessionPresetFilter_->addItem(QStringLiteral("全部会话"), QStringLiteral("all"));
@@ -616,8 +633,6 @@ DbaDocumentWidget::DbaDocumentWidget(
     sessionPresetFilter_->addItem(QStringLiteral("本次变化"), QStringLiteral("changed"));
     sessionPresetFilter_->addItem(QStringLiteral("本客户端"), QStringLiteral("client"));
     sessionPresetFilter_->addItem(QStringLiteral("当前用户"), QStringLiteral("currentUser"));
-    // Risk counters must remain readable, independently of toolbar overflow.
-    sessionsLayout->addWidget(sessionSummary_);
 
     auto* sessionFilters = new QToolBar(sessionsPage);
     sessionFilters->setObjectName(QStringLiteral("sessionManagerFilters"));
@@ -642,6 +657,11 @@ DbaDocumentWidget::DbaDocumentWidget(
     sessionAppFilter_->setAccessibleName(QStringLiteral("应用名称筛选"));
     SearchField::setPrompt(sessionAppFilter_, QStringLiteral("应用"), QStringLiteral("应用名称"));
     sessionAppFilter_->setClearButtonEnabled(true);
+    sessionSqlFilter_ = new QLineEdit(sessionsPage);
+    sessionSqlFilter_->setObjectName(QStringLiteral("sessionSqlFilter"));
+    sessionSqlFilter_->setAccessibleName(QStringLiteral("SQL 与锁源对象关键字筛选"));
+    SearchField::setPrompt(sessionSqlFilter_, QStringLiteral("锁源/SQL"), QStringLiteral("包名、表名或 SQL 关键字"));
+    sessionSqlFilter_->setClearButtonEnabled(true);
     userSessionsOnly_ = new QCheckBox(QStringLiteral("仅用户会话"), sessionsPage);
     currentUserOnly_ = new QCheckBox(QStringLiteral("仅当前用户"), sessionsPage);
     hideClientSessions_ = new QCheckBox(QStringLiteral("隐藏本客户端"), sessionsPage);
@@ -649,6 +669,7 @@ DbaDocumentWidget::DbaDocumentWidget(
     sessionFilters->addWidget(sessionStateFilter_);
     sessionFilters->addWidget(sessionIpFilter_);
     sessionFilters->addWidget(sessionAppFilter_);
+    sessionFilters->addWidget(sessionSqlFilter_);
     auto* moreFilters = new QToolButton(sessionsPage);
     moreFilters->setText(QStringLiteral("更多筛选"));
     moreFilters->setAccessibleName(QStringLiteral("更多会话筛选条件"));
@@ -672,7 +693,7 @@ DbaDocumentWidget::DbaDocumentWidget(
         filter->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         filter->setMaximumWidth(160);
     }
-    for (QLineEdit* filter : {sessionIpFilter_, sessionAppFilter_}) {
+    for (QLineEdit* filter : {sessionIpFilter_, sessionAppFilter_, sessionSqlFilter_}) {
         filter->setMinimumWidth(100);
         filter->setMaximumWidth(200);
     }
@@ -685,6 +706,7 @@ DbaDocumentWidget::DbaDocumentWidget(
         const QSignalBlocker stateBlock(sessionStateFilter_);
         const QSignalBlocker ipBlock(sessionIpFilter_);
         const QSignalBlocker appBlock(sessionAppFilter_);
+        const QSignalBlocker sqlBlock(sessionSqlFilter_);
         const QSignalBlocker sessionsBlock(userSessionsOnly_);
         const QSignalBlocker currentBlock(currentUserOnly_);
         const QSignalBlocker clientBlock(hideClientSessions_);
@@ -693,21 +715,50 @@ DbaDocumentWidget::DbaDocumentWidget(
         sessionStateFilter_->setCurrentIndex(0);
         sessionIpFilter_->clear();
         sessionAppFilter_->clear();
+        sessionSqlFilter_->clear();
         userSessionsOnly_->setChecked(false);
         currentUserOnly_->setChecked(false);
         hideClientSessions_->setChecked(false);
         applySessionFilters();
     });
     sessionsLayout->addWidget(sessionFilters);
+    auto* summaryRow = new QHBoxLayout();
+    summaryRow->setContentsMargins(2, 0, 2, 0);
+    summaryRow->setSpacing(12);
     sessionsState_ = new QLabel(QStringLiteral("尚未刷新会话。"), sessionsPage);
-    sessionsLayout->addWidget(sessionsState_);
+    summaryRow->addWidget(sessionSummary_, 1);
+    summaryRow->addWidget(sessionsState_, 0, Qt::AlignRight);
+    sessionsLayout->addLayout(summaryRow);
     sessions_ = new QTableWidget(sessionsPage);
     sessions_->setObjectName(QStringLiteral("sessionManagerTable"));
     sessions_->setAccessibleName(QStringLiteral("数据库会话列表"));
     sessions_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    sessions_->setSelectionMode(QAbstractItemView::SingleSelection);
+    sessions_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     sessions_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     sessions_->setAlternatingRowColors(true);
+    sessions_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(sessions_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        const QSignalBlocker pauseRefresh(sessionsTimer_);
+        if (QTableWidgetItem* clicked = sessions_->itemAt(pos)) {
+            if (!clicked->isSelected()) sessions_->selectRow(clicked->row());
+        }
+        if (sessions_->currentRow() < 0) return;
+        QMenu menu(sessions_);
+        QAction* killAct = menu.addAction(closeSession_->text());
+        killAct->setEnabled(closeSession_->isEnabled());
+        connect(killAct, &QAction::triggered, this, &DbaDocumentWidget::closeSelectedSession);
+        QAction* cancelAct = menu.addAction(QStringLiteral("取消操作"));
+        cancelAct->setEnabled(cancelSessionOperation_->isEnabled());
+        connect(cancelAct, &QAction::triggered, this, &DbaDocumentWidget::cancelSelectedSessionOperation);
+        menu.addSeparator();
+        QAction* sqlAct = menu.addAction(QStringLiteral("在 SQL 窗口打开"));
+        sqlAct->setEnabled(openSessionSql_->isEnabled());
+        connect(sqlAct, &QAction::triggered, openSessionSql_, &QPushButton::click);
+        QAction* explainAct = menu.addAction(QStringLiteral("执行计划 (EXPLAIN)"));
+        explainAct->setEnabled(explainSessionSql_->isEnabled());
+        connect(explainAct, &QAction::triggered, explainSessionSql_, &QPushButton::click);
+        menu.exec(sessions_->viewport()->mapToGlobal(pos));
+    });
     sessions_->setWordWrap(false);
     sessions_->setTextElideMode(Qt::ElideRight);
     sessions_->setSortingEnabled(true);
@@ -745,26 +796,35 @@ DbaDocumentWidget::DbaDocumentWidget(
     sessionSql_->setReadOnly(true);
     sessionSql_->setPlaceholderText(QStringLiteral("选择会话后点击“完整 SQL”。"));
     auto* sqlActions = new QHBoxLayout();
+    sqlActions->setContentsMargins(0, 0, 0, 0);
+    sqlActions->setSpacing(6);
+    loadSessionSql_ = new QPushButton(QStringLiteral("完整 SQL"), sessionsPage);
     copySessionSql_ = new QPushButton(QStringLiteral("复制 SQL"), sessionsPage);
     openSessionSql_ = new QPushButton(QStringLiteral("SQL 窗口"), sessionsPage);
+    explainSessionSql_ = new QPushButton(QStringLiteral("执行计划"), sessionsPage);
+    explainSessionSql_->setObjectName(QStringLiteral("explainSessionSqlButton"));
+    explainSessionSql_->setToolTip(QStringLiteral("在 SQL Window 中以 EXPLAIN 分析此会话的慢查询"));
+    sqlActions->addWidget(loadSessionSql_);
     sqlActions->addWidget(copySessionSql_);
     sqlActions->addWidget(openSessionSql_);
+    sqlActions->addWidget(explainSessionSql_);
     sqlActions->addStretch(1);
     sessionDetailTabs_ = new QTabWidget(sessionsPage);
     sessionDetailTabs_->setObjectName(QStringLiteral("sessionDetailTabs"));
     sessionDetailTabs_->setAccessibleName(QStringLiteral("选中会话详情"));
+    sessionDetailTabs_->setMinimumHeight(140);
     auto* overviewPage = new QWidget(sessionDetailTabs_);
     auto* overviewLayout = new QVBoxLayout(overviewPage);
-    overviewLayout->setContentsMargins(8, 8, 8, 8);
+    overviewLayout->setContentsMargins(8, 6, 8, 6);
     overviewLayout->addWidget(sessionDetails_);
     overviewLayout->addStretch(1);
     sessionDetailTabs_->addTab(overviewPage, QStringLiteral("概览"));
     auto* sqlPage = new QWidget(sessionDetailTabs_);
     auto* sqlLayout = new QVBoxLayout(sqlPage);
-    sqlLayout->setContentsMargins(8, 8, 8, 8);
-    sqlLayout->setSpacing(4);
-    sqlLayout->addWidget(sessionSql_, 1);
+    sqlLayout->setContentsMargins(8, 6, 8, 6);
+    sqlLayout->setSpacing(6);
     sqlLayout->addLayout(sqlActions);
+    sqlLayout->addWidget(sessionSql_, 1);
     sessionDetailTabs_->addTab(sqlPage, QStringLiteral("当前／最近 SQL"));
     auto* lockPage = new QWidget(sessionDetailTabs_);
     auto* lockLayout = new QVBoxLayout(lockPage);
@@ -829,6 +889,9 @@ DbaDocumentWidget::DbaDocumentWidget(
     lockUpdatedAt_ = new QLabel(QStringLiteral("尚未刷新"), locksPage);
     lockUpdatedAt_->setObjectName(QStringLiteral("lockUpdatedAt"));
     lockActionsLayout->addWidget(lockUpdatedAt_);
+    exportLockReport_ = new QPushButton(QStringLiteral("导出锁快照…"), locksPage);
+    exportLockReport_->setObjectName(QStringLiteral("exportLockSnapshot"));
+    lockActionsLayout->addWidget(exportLockReport_);
     locksLayout->addWidget(lockActions);
     lockState_ = new QLabel(QStringLiteral("尚未加载锁等待关系。"), locksPage);
     lockState_->setObjectName(QStringLiteral("lockWaitState"));
@@ -1493,9 +1556,14 @@ DbaDocumentWidget::DbaDocumentWidget(
     sessionThread_ = new QThread(this);
     session_ = new DpiSession();
     session_->moveToThread(sessionThread_);
+    connect(this, &DbaDocumentWidget::queryRequested, session_, &DpiSession::execute, Qt::QueuedConnection);
     connect(sessionThread_, &QThread::finished, session_, &QObject::deleteLater);
     connect(session_, &DpiSession::stateChanged, this, &DbaDocumentWidget::handleState);
-    connect(session_, &DpiSession::connected, this, [this](const ConnectionProfile& profile) {
+    connect(session_, &DpiSession::sessionEpochChanged, this, [this](quint64 epoch) {
+        sessionGeneration_ = epoch;
+        databaseIdentity_ = {};
+        fullSqlSessionKey_.clear();
+        sessions_->clearSelection();
         hasSessionSnapshot_ = false;
         compareSessionSnapshot_ = false;
         previousSessionSnapshot_.clear();
@@ -1503,10 +1571,24 @@ DbaDocumentWidget::DbaDocumentWidget(
         pendingSessionKeys_.clear();
         pendingSessionColumns_.clear();
         pendingSessionRows_.clear();
+        pendingLockColumns_.clear();
+        pendingLockRows_.clear();
+        request_ = Request::None;
+        if (lockIncidentProfileId_ != pendingProfile_.id || !lockIncidentAwaitingConnection_) {
+            lockIncidentProfileId_.clear();
+            lockIncidentSql_.clear();
+            lockIncidentError_.clear();
+        }
+    });
+    connect(session_, &DpiSession::connected, this, [this](const ConnectionProfile& profile) {
+        pendingSessionAction_ = PendingSessionAction::None;
+        pendingActionFromLocks_ = false;
+        closeCommitPending_ = false;
+        batchTargets_.clear();
+        batchOutcomes_.clear();
         sessionNewCount_ = 0;
         sessionChangedCount_ = 0;
         sessionEndedCount_ = 0;
-        sessionLastRefresh_.clear();
         verifyingSessionId_ = 0;
         verifyingSessionSeq_ = 0;
         verifiedSessionSeq_ = 0;
@@ -1522,6 +1604,13 @@ DbaDocumentWidget::DbaDocumentWidget(
         parameterRefreshPending_ = false;
         profile_ = profile;
         pendingProfile_ = {};
+        updateConnectionContext();
+        if (lockIncidentProfileId_ != profile_.id) {
+            lockIncidentProfileId_.clear();
+            lockIncidentSql_.clear();
+            lockIncidentError_.clear();
+        }
+        lockIncidentAwaitingConnection_ = false;
         refreshComparisonProfiles();
         refreshPrimaryView();
         const int interval = sessionRefreshInterval_->currentData().toInt();
@@ -1540,9 +1629,11 @@ DbaDocumentWidget::DbaDocumentWidget(
     connect(session_, &DpiSession::activeEndpointChanged, this,
         [this](const ConnectionEndpoint&, const ObservedDatabaseIdentity& identity) {
             databaseIdentity_ = identity;
+            updateConnectionContext();
         });
     connect(session_, &DpiSession::batchReady, this, &DbaDocumentWidget::handleBatch);
     connect(session_, &DpiSession::failed, this, [this](const SessionError& error) {
+        if (error.sessionEpoch != sessionGeneration_) return;
         if (request_ == Request::ParameterUpdate) return;
         if (request_ == Request::CreateUser) return;
         if (request_ == Request::Parameters && !parameterCompatibilityAttempted_) return;
@@ -1559,7 +1650,8 @@ DbaDocumentWidget::DbaDocumentWidget(
     });
     connect(session_, &DpiSession::executionFinished, this,
         [this](const QString&, const QString&, qint64, qint64, bool success,
-               int, const QString& error, bool) {
+               int, const QString& error, bool, quint64, quint64 epoch) {
+            if (epoch != sessionGeneration_) return;
             const Request completed = request_;
             if (completed == Request::ParameterUpdate) {
                 request_ = Request::None;
@@ -1632,6 +1724,12 @@ DbaDocumentWidget::DbaDocumentWidget(
                     verifiedSessionExists_ = false;
                     verifiedSessionIdentityValid_ = false;
                     verifyingSessionFromLocks_ = false;
+                    if (!batchTargets_.isEmpty()) {
+                        const QString outcome = pendingSessionActionOutcome_;
+                        pendingSessionActionOutcome_.clear();
+                        finishBatchSession(outcome);
+                        return;
+                    }
                     QTimer::singleShot(0, this, refreshLocksPage
                         ? &DbaDocumentWidget::refreshLocks
                         : &DbaDocumentWidget::refreshSessions);
@@ -1643,6 +1741,10 @@ DbaDocumentWidget::DbaDocumentWidget(
                     verifiedSessionExists_ = false;
                     verifiedSessionIdentityValid_ = false;
                     verifyingSessionFromLocks_ = false;
+                    if (!batchTargets_.isEmpty()) {
+                        finishBatchSession(QStringLiteral("复查失败，终止结果未知：") + error, true);
+                        return;
+                    }
                     updateActions();
                 }
                 return;
@@ -1658,7 +1760,8 @@ DbaDocumentWidget::DbaDocumentWidget(
                         : QStringLiteral("目标会话已结束或序列已变化；未执行操作，请刷新后重试。"));
                     const bool refreshLockPage = pendingActionFromLocks_;
                     pendingActionFromLocks_ = false;
-                    if (refreshLockPage) refreshLocks(); else refreshSessions();
+                    if (!batchTargets_.isEmpty()) finishBatchSession(QStringLiteral("身份复核未匹配，已跳过。"));
+                    else if (refreshLockPage) refreshLocks(); else refreshSessions();
                 }
                 return;
             }
@@ -1675,8 +1778,9 @@ DbaDocumentWidget::DbaDocumentWidget(
                     pendingLockRows_.clear();
                     lockState_->setText(QStringLiteral(
                         "锁对象详细字段不可用，正在回退基础等待关系…"));
-                    QTimer::singleShot(0, this, [this]() {
-                        execute(Request::Locks, DbaDiagnostics::lockWaitsSql());
+                    QTimer::singleShot(0, this, [this, epoch]() {
+                        if (epoch == sessionGeneration_ && pendingProfile_.id.isEmpty())
+                            execute(Request::Locks, DbaDiagnostics::lockWaitsSql());
                     });
                     return;
                 }
@@ -1716,6 +1820,10 @@ DbaDocumentWidget::DbaDocumentWidget(
                         || completed == Request::CloseSession) {
                     pendingSessionAction_ = PendingSessionAction::None;
                     pendingActionFromLocks_ = false;
+                    if (!batchTargets_.isEmpty()) {
+                        finishBatchSession(QStringLiteral("请求失败：") + error, true);
+                        return;
+                    }
                     const int interval = lockRefreshInterval_->currentData().toInt();
                     if (kind_ == DbaDocumentKind::Locks && interval > 0
                             && state_ == SessionState::Connected) {
@@ -1776,7 +1884,8 @@ DbaDocumentWidget::DbaDocumentWidget(
                 verifiedSessionExists_ = false;
                 verifiedSessionSeq_ = 0;
                 verifiedSessionIdentityValid_ = false;
-                QTimer::singleShot(400, this, [this]() {
+                QTimer::singleShot(400, this, [this, generation = sessionGeneration_]() {
+                    if (generation != sessionGeneration_) return;
                     if (state_ != SessionState::Connected || request_ != Request::None) {
                         QLabel* stateLabel = verifyingSessionFromLocks_
                             ? lockState_ : sessionsState_;
@@ -1788,6 +1897,10 @@ DbaDocumentWidget::DbaDocumentWidget(
                         verifiedSessionExists_ = false;
                         verifiedSessionIdentityValid_ = false;
                         verifyingSessionFromLocks_ = false;
+                        if (!batchTargets_.isEmpty()) {
+                            finishBatchSession(stateLabel->text(), true);
+                            return;
+                        }
                         updateActions();
                         return;
                     }
@@ -1807,6 +1920,10 @@ DbaDocumentWidget::DbaDocumentWidget(
             pendingActionFromLocks_ = false;
             pendingSessionId_ = 0;
             pendingSessionSeq_ = 0;
+            if (!batchTargets_.isEmpty()) {
+                finishBatchSession(stateLabel->text(), true);
+                return;
+            }
         }
         updateActions();
     });
@@ -1907,20 +2024,9 @@ DbaDocumentWidget::DbaDocumentWidget(
     connect(refreshSessions_, &QPushButton::clicked, this, &DbaDocumentWidget::refreshSessions);
     connect(loadSessionSql_, &QPushButton::clicked,
         this, &DbaDocumentWidget::loadSelectedSessionSql);
-    connect(copySessionSummary_, &QAction::triggered, this, [this]() {
-        const qint64 sessionId = selectedSessionNumber(QStringLiteral("SESS_ID"));
-        if (sessionId <= 0) return;
-        QApplication::clipboard()->setText(QStringLiteral(
-            "%1\n\n%2\n\n当前／最近 SQL：\n%3")
-            .arg(selectedSessionContext(sessionId), sessionDetails_->text(),
-                selectedSessionValue(QStringLiteral("SQL_TEXT")).trimmed().isEmpty()
-                    ? QStringLiteral("—")
-                    : selectedSessionValue(QStringLiteral("SQL_TEXT"))));
-        sessionsState_->setText(QStringLiteral("会话 %1 的诊断摘要已复制。").arg(sessionId));
-    });
-    connect(cancelSessionOperation_, &QAction::triggered,
+    connect(cancelSessionOperation_, &QPushButton::clicked,
         this, &DbaDocumentWidget::cancelSelectedSessionOperation);
-    connect(closeSession_, &QAction::triggered,
+    connect(closeSession_, &QPushButton::clicked,
         this, &DbaDocumentWidget::closeSelectedSession);
     connect(openSessionLocks_, &QPushButton::clicked, this, [this]() {
         pages_->setCurrentIndex(dbaDocumentPage(DbaDocumentKind::Locks));
@@ -1932,8 +2038,17 @@ DbaDocumentWidget::DbaDocumentWidget(
     });
     connect(openSessionSql_, &QPushButton::clicked, this, [this]() {
         const QString sql = sessionSql_->toPlainText().trimmed();
-        if (!sql.isEmpty()) emit openSqlRequested(sql, connectionProfileId());
+        if (!sql.isEmpty() && matchesActiveSource(sessionSource_))
+            emit openSqlRequested(sql, sessionSource_.profileId);
     });
+    connect(explainSessionSql_, &QPushButton::clicked, this, [this]() {
+        const QString sql = sessionSql_->toPlainText().trimmed();
+        if (sql.isEmpty() || !matchesActiveSource(sessionSource_)) return;
+        const QString explainSql = sql.startsWith(QStringLiteral("EXPLAIN"), Qt::CaseInsensitive)
+            ? sql : QStringLiteral("EXPLAIN\n") + sql;
+        emit openSqlRequested(explainSql, sessionSource_.profileId);
+    });
+    connect(sessionSqlFilter_, &QLineEdit::textChanged, this, &DbaDocumentWidget::applySessionFilters);
     connect(refreshLocks_, &QPushButton::clicked, this, &DbaDocumentWidget::refreshLocks);
     connect(fitLockGraph_, &QPushButton::clicked, lockGraph_,
         &LockWaitGraphWidget::fitContents);
@@ -1948,16 +2063,26 @@ DbaDocumentWidget::DbaDocumentWidget(
         QApplication::clipboard()->setText(lockDetails_->toPlainText());
         lockState_->setText(QStringLiteral("诊断详情已复制。"));
     });
+    connect(exportLockReport_, &QPushButton::clicked, this, [this]() {
+        const QByteArray report = lockReport().toUtf8();
+        if (report.isEmpty()) return;
+        const QString path = SaveFileDialog::getSaveFileName(this, QStringLiteral("导出锁等待快照"),
+            QStringLiteral("锁等待快照.txt"), QStringLiteral("文本文件 (*.txt)"));
+        if (path.isEmpty()) return;
+        QString error;
+        if (!saveLockReport(path, report, error))
+            QMessageBox::warning(this, QStringLiteral("导出失败"), error);
+    });
     connect(openBlockerSql_, &QPushButton::clicked, this, [this]() {
         if (const LockWaitRecord* record = selectedLockRecord();
-                record != nullptr && !record->blockerSql.trimmed().isEmpty()) {
-            emit openSqlRequested(record->blockerSql, connectionProfileId());
+                record != nullptr && matchesActiveSource(lockSource_) && !record->blockerSql.trimmed().isEmpty()) {
+            emit openSqlRequested(record->blockerSql, lockSource_.profileId);
         }
     });
     connect(openWaiterSql_, &QPushButton::clicked, this, [this]() {
         if (const LockWaitRecord* record = selectedLockRecord();
-                record != nullptr && !record->waiterSql.trimmed().isEmpty()) {
-            emit openSqlRequested(record->waiterSql, connectionProfileId());
+                record != nullptr && matchesActiveSource(lockSource_) && !record->waiterSql.trimmed().isEmpty()) {
+            emit openSqlRequested(record->waiterSql, lockSource_.profileId);
         }
     });
     connect(cancelBlockerOperation_, &QPushButton::clicked, this, [this]() {
@@ -2191,6 +2316,7 @@ void DbaDocumentWidget::setConnectionPending(ConnectionProfile profile, QString 
 
 void DbaDocumentWidget::connectDatabase(ConnectionProfile profile, QByteArray password) {
     pendingProfile_ = profile;
+    updateActions();
     QMetaObject::invokeMethod(session_, "connectToDatabase", Qt::QueuedConnection,
         Q_ARG(ConnectionProfile, profile), Q_ARG(QByteArray, password));
 }
@@ -2206,6 +2332,8 @@ void DbaDocumentWidget::disconnectDatabase() {
 void DbaDocumentWidget::setLockIncidentContext(QString sql, QString error) {
     lockIncidentSql_ = std::move(sql);
     lockIncidentError_ = std::move(error);
+    lockIncidentProfileId_ = connectionProfileId();
+    lockIncidentAwaitingConnection_ = !pendingProfile_.id.isEmpty();
     const SqlOperationInfo operation = DbaDiagnostics::analyzeSqlOperation(
         lockIncidentSql_, profile_.user);
     lockState_->setText(QStringLiteral(
@@ -2213,7 +2341,7 @@ void DbaDocumentWidget::setLockIncidentContext(QString sql, QString error) {
         .arg(lockIncidentError_.simplified(), operation.operation,
             operation.objectName.isEmpty() ? QStringLiteral("未知")
                                            : operation.objectName));
-    if (state_ == SessionState::Connected && !isBusy()) refreshLocks();
+    if (!lockIncidentAwaitingConnection_ && state_ == SessionState::Connected && !isBusy()) refreshLocks();
 }
 
 void DbaDocumentWidget::execute(Request request, const QString& sql) {
@@ -2241,8 +2369,10 @@ void DbaDocumentWidget::execute(Request request, const QString& sql) {
         pendingLockColumns_.clear();
         pendingLockRows_.clear();
     }
+    if (request == Request::Sessions || request == Request::LocksDetailed || request == Request::Locks)
+        samplingStartedAt_ = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
     updateActions();
-    QMetaObject::invokeMethod(session_, "execute", Qt::QueuedConnection, Q_ARG(QString, sql));
+    emit queryRequested(sql);
 }
 
 void DbaDocumentWidget::refreshPrimaryView() {
@@ -2264,13 +2394,12 @@ void DbaDocumentWidget::refreshPrimaryView() {
 }
 
 void DbaDocumentWidget::refreshSessions() {
-    if (isBusy()) return;
-    sessionSelectionKey_ = selectedSessionKey();
+    if (isBusy() || !pendingProfile_.id.isEmpty()) return;
     sessionScrollValue_ = sessions_->verticalScrollBar()->value();
     sessionSortColumn_ = sessions_->rowCount() > 0 && sessions_->isSortingEnabled()
         ? sessions_->horizontalHeader()->sortIndicatorSection() : -1;
     sessionSortOrder_ = sessions_->horizontalHeader()->sortIndicatorOrder();
-    compareSessionSnapshot_ = hasSessionSnapshot_;
+    compareSessionSnapshot_ = hasSessionSnapshot_ && matchesActiveSource(sessionSource_);
     sessionSnapshotIdentityAvailable_ = true;
     pendingSessionColumns_.clear();
     pendingSessionRows_.clear();
@@ -2283,10 +2412,9 @@ void DbaDocumentWidget::refreshSessions() {
     execute(Request::Sessions, DbaDiagnostics::sessionsSql());
 }
 void DbaDocumentWidget::refreshLocks() {
-    if (isBusy() || state_ != SessionState::Connected) return;
+    if (isBusy() || state_ != SessionState::Connected || !pendingProfile_.id.isEmpty()) return;
     const LockWaitRecord* selected = selectedLockRecord();
-    lockSelectionKey_ = selected == nullptr ? QString() : QStringLiteral("%1:%2:%3")
-        .arg(selected->blockerSessionId).arg(selected->waiterSessionId).arg(selected->tableId);
+    lockSelectionKey_ = selected && matchesActiveSource(lockSource_) ? lockRecordKey(*selected) : QString();
     lockCompatibilityAttempted_ = false;
     lockState_->setText(lockRecords_.isEmpty()
         ? QStringLiteral("正在采集锁等待、会话和对象信息…")
@@ -2299,6 +2427,11 @@ void DbaDocumentWidget::refreshLocks() {
 }
 
 void DbaDocumentWidget::commitLockSnapshot() {
+    if (pendingLockColumns_.isEmpty()) {
+        showRequestFailure(Request::Locks, QStringLiteral("等待关系未返回可识别的列结构"));
+        return;
+    }
+    lockSource_ = sampledSource();
     const bool compatibilityMode = !pendingLockColumns_.contains(
         QStringLiteral("BLOCKER_SESS_SEQ"));
     QVector<LockWaitRecord> records = DbaDiagnostics::lockWaitRecords(
@@ -2309,6 +2442,7 @@ void DbaDocumentWidget::commitLockSnapshot() {
     for (const LockWaitEdge& edge : edges) waiterIds.insert(edge.waiterSessionId);
 
     const bool sorting = locks_->isSortingEnabled();
+    QSignalBlocker blockSelection(locks_);
     locks_->setSortingEnabled(false);
     locks_->clear();
     locks_->setColumnCount(11);
@@ -2358,13 +2492,14 @@ void DbaDocumentWidget::commitLockSnapshot() {
     lockRecords_ = std::move(records);
     lockEdges_ = edges;
     lockGraph_->setRecords(lockRecords_);
+    blockSelection.unblock();
     lockSummary_->setText(QStringLiteral(
         "关系 %1｜会话 %2｜根阻塞者 %3｜最大深度 %4｜%5")
         .arg(summary.relationCount).arg(summary.sessionCount)
         .arg(summary.rootBlockerCount).arg(summary.maximumDepth)
         .arg(summary.cycle ? QStringLiteral("检测到循环") : QStringLiteral("未检测到循环")));
-    lockUpdatedAt_->setText(QStringLiteral("更新于 %1")
-        .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))));
+    lockUpdatedAt_->setText(lockSource_.description);
+    lockUpdatedAt_->setTextFormat(Qt::PlainText);
     lockContent_->setCurrentIndex(lockRecords_.isEmpty() ? 0 : 1);
     if (lockRecords_.isEmpty()) {
         lockEmptyTitle_->setText(QStringLiteral("本次快照未发现锁等待"));
@@ -2398,7 +2533,8 @@ void DbaDocumentWidget::commitLockSnapshot() {
         lockState_->setText(QStringLiteral(
             "已生成诊断快照。对象来自阻塞事务持锁记录；“候选”不等同于唯一根因。"));
     }
-    if (!lockIncidentSql_.trimmed().isEmpty()) {
+    if (!lockIncidentSql_.trimmed().isEmpty() && lockIncidentProfileId_ == profile_.id
+            && !lockIncidentAwaitingConnection_) {
         const SqlOperationInfo incident = DbaDiagnostics::analyzeSqlOperation(
             lockIncidentSql_, profile_.user);
         lockState_->setText(QStringLiteral("%1 请求操作：%2；目标：%3。")
@@ -2410,8 +2546,7 @@ void DbaDocumentWidget::commitLockSnapshot() {
     int selectedIndex = -1;
     for (int index = 0; index < lockRecords_.size(); ++index) {
         const LockWaitRecord& record = lockRecords_.at(index);
-        const QString key = QStringLiteral("%1:%2:%3")
-            .arg(record.blockerSessionId).arg(record.waiterSessionId).arg(record.tableId);
+        const QString key = lockRecordKey(record);
         if (key == lockSelectionKey_) {
             selectedIndex = index;
             break;
@@ -2419,7 +2554,7 @@ void DbaDocumentWidget::commitLockSnapshot() {
     }
     if (selectedIndex < 0 && !lockRecords_.isEmpty()) selectedIndex = 0;
     if (selectedIndex >= 0) applyLockSelection(selectedIndex);
-    else updateLockDetails();
+    updateLockDetails();
     pendingLockColumns_.clear();
     pendingLockRows_.clear();
     const int interval = lockRefreshInterval_->currentData().toInt();
@@ -2492,14 +2627,52 @@ void DbaDocumentWidget::updateLockDetails() {
         return;
     }
     lockDetails_->parentWidget()->show();
-    QString object = QStringLiteral("未知");
-    if (!record->objectName.isEmpty()) {
-        object = record->objectSchema.isEmpty() ? record->objectName
-            : record->objectSchema + QLatin1Char('.') + record->objectName;
-    } else if (record->tableId > 0) {
-        object = QStringLiteral("TABLE_ID %1").arg(record->tableId);
+    lockDetails_->setPlainText(lockSource_.description + QStringLiteral("\n\n") + lockRecordDetails(*record));
+    const int index = locks_->item(locks_->currentRow(), 0)->data(Qt::UserRole).toInt();
+    lockGraph_->selectRecord(index);
+    applyLockFilter();
+    updateActions();
+}
+
+DbaDocumentWidget::SnapshotSource DbaDocumentWidget::sampledSource() const {
+    const QString instance = databaseIdentity_.instanceName.isEmpty()
+        ? QStringLiteral("未返回") : databaseIdentity_.instanceName;
+    return {profile_.id, sessionGeneration_, profile_.user, QStringLiteral("快照来源：%1 [%2]｜实例：%3｜采样：%4")
+        .arg(profile_.name, connectionEnvironmentLabel(profile_.environment), instance,
+            samplingStartedAt_)};
+}
+
+bool DbaDocumentWidget::matchesActiveSource(const SnapshotSource& source) const {
+    return source.epoch != 0 && source.epoch == sessionGeneration_ && !source.profileId.isEmpty()
+        && source.profileId == profile_.id && pendingProfile_.id.isEmpty()
+        && (state_ == SessionState::Connected || state_ == SessionState::Executing);
+}
+
+QString DbaDocumentWidget::lockReport() const {
+    if (lockSource_.description.isEmpty()) return {};
+    QStringList sections{lockSource_.description, lockSummary_->text()};
+    for (const auto& record : lockRecords_) sections.append(lockRecordDetails(record));
+    return sections.join(QStringLiteral("\n\n"));
+}
+
+bool DbaDocumentWidget::saveLockReport(const QString& path, const QByteArray& report, QString& error) {
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(report) != report.size() || !file.commit()) {
+        error = file.errorString();
+        return false;
     }
-    lockDetails_->setPlainText(QStringLiteral(
+    return true;
+}
+
+QString DbaDocumentWidget::lockRecordDetails(const LockWaitRecord& record) const {
+    QString object = QStringLiteral("未知");
+    if (!record.objectName.isEmpty()) {
+        object = record.objectSchema.isEmpty() ? record.objectName
+            : record.objectSchema + QLatin1Char('.') + record.objectName;
+    } else if (record.tableId > 0) {
+        object = QStringLiteral("TABLE_ID %1").arg(record.tableId);
+    }
+    return QStringLiteral(
         "等待关系\n"
         "  阻塞会话：%1／序列 %2／事务 %3\n"
         "  等待会话：%4／序列 %5／事务 %6\n\n"
@@ -2515,21 +2688,17 @@ void DbaDocumentWidget::updateLockDetails() {
         "阻塞当前／最近操作\n"
         "  %18｜用户 %19｜应用 %20｜客户端 %21／%22\n"
         "  SQL：%23")
-        .arg(record->blockerSessionId).arg(record->blockerSessionSeq)
-        .arg(record->blockerTransactionId).arg(record->waiterSessionId)
-        .arg(record->waiterSessionSeq).arg(record->waiterTransactionId)
-        .arg(object).arg(record->tableId).arg(record->lockType, record->lockMode,
-            DbaDiagnostics::confidenceLabel(record->objectConfidence),
-            record->waiterOperation.operation, record->waiterUser,
-            record->waiterApplication, record->waiterIp, record->waiterHost,
-            record->waiterSql.isEmpty() ? QStringLiteral("—") : record->waiterSql,
-            record->blockerOperation.operation, record->blockerUser,
-            record->blockerApplication, record->blockerIp, record->blockerHost,
-            record->blockerSql.isEmpty() ? QStringLiteral("—") : record->blockerSql));
-    const int index = locks_->item(locks_->currentRow(), 0)->data(Qt::UserRole).toInt();
-    lockGraph_->selectRecord(index);
-    applyLockFilter();
-    updateActions();
+        .arg(record.blockerSessionId).arg(record.blockerSessionSeq)
+        .arg(record.blockerTransactionId).arg(record.waiterSessionId)
+        .arg(record.waiterSessionSeq).arg(record.waiterTransactionId)
+        .arg(object).arg(record.tableId).arg(record.lockType, record.lockMode,
+            DbaDiagnostics::confidenceLabel(record.objectConfidence),
+            record.waiterOperation.operation, record.waiterUser,
+            record.waiterApplication, record.waiterIp, record.waiterHost,
+            record.waiterSql.isEmpty() ? QStringLiteral("—") : record.waiterSql,
+            record.blockerOperation.operation, record.blockerUser,
+            record.blockerApplication, record.blockerIp, record.blockerHost,
+            record.blockerSql.isEmpty() ? QStringLiteral("—") : record.blockerSql);
 }
 void DbaDocumentWidget::refreshCounts() {
     execute(Request::Counts, DbaDiagnostics::sessionCountsSql());
@@ -2598,7 +2767,7 @@ void DbaDocumentWidget::createUser() {
     layout->addLayout(form);
     auto* buttons = new QDialogButtonBox(
         QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("创建用户"));
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("创建"));
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -2713,13 +2882,15 @@ void DbaDocumentWidget::cancelRequest() {
 
 void DbaDocumentWidget::loadSelectedSessionSql() {
     const qint64 sessionId = selectedSessionNumber(QStringLiteral("SESS_ID"));
-    if (sessionId <= 0 || isBusy()) return;
+    const qint64 sequence = selectedSessionNumber(QStringLiteral("SESS_SEQ"));
+    if (sessionId <= 0 || sequence <= 0 || isBusy() || !matchesActiveSource(sessionSource_)) return;
+    fullSqlSessionKey_ = selectedSessionKey();
     sessionSql_->clear();
     sessionSql_->setPlaceholderText(QStringLiteral("正在读取完整 SQL…"));
     sessionDetailTabs_->setCurrentIndex(1);
     sessionsState_->setText(QStringLiteral("正在按需读取会话 %1 的完整 SQL…")
         .arg(sessionId));
-    execute(Request::FullSessionSql, DbaDiagnostics::fullSessionSql(sessionId));
+    execute(Request::FullSessionSql, DbaDiagnostics::fullSessionSql(sessionId, sequence));
 }
 
 void DbaDocumentWidget::cancelSelectedSessionOperation() {
@@ -2731,40 +2902,100 @@ void DbaDocumentWidget::closeSelectedSession() {
 }
 
 void DbaDocumentWidget::beginSessionAction(PendingSessionAction action) {
-    const qint64 sessionId = selectedSessionNumber(QStringLiteral("SESS_ID"));
-    const qint64 sessionSeq = selectedSessionNumber(QStringLiteral("SESS_SEQ"));
-    if (profile_.readOnly) {
-        QMessageBox::warning(this, QStringLiteral("只读连接"),
-            QStringLiteral("当前连接设置为只读，不能执行会话取消或终止操作。"));
-        return;
-    }
-    if (sessionId <= 0 || sessionSeq <= 0
-            || selectedSessionValue(QStringLiteral("IS_SELF")) == QStringLiteral("1")) {
-        QMessageBox::warning(this, QStringLiteral("禁止操作会话"),
-            QStringLiteral("不能操作当前管理连接，且会话 ID 与序列号必须有效。"));
-        return;
-    }
+    const auto rows = selectedSessionRows();
     const bool closing = action == PendingSessionAction::CloseSession;
-    const QString target = selectedSessionContext(sessionId);
-    const QString sql = selectedSessionValue(QStringLiteral("SQL_TEXT"));
+    if (rows.isEmpty() || (!closing && rows.size() != 1) || !isConnected() || isBusy()
+            || profile_.readOnly || !pendingProfile_.id.isEmpty()) return;
+    const QSignalBlocker pauseRefresh(sessionsTimer_);
+    const quint64 generation = sessionGeneration_;
+    QList<QPair<qint64, qint64>> targets;
+    QStringList descriptions;
+    for (int row : rows) {
+        if (!validSessionTarget(row)) return;
+        const qint64 id = sessionValue(row, QStringLiteral("SESS_ID")).toLongLong();
+        const qint64 seq = sessionValue(row, QStringLiteral("SESS_SEQ")).toLongLong();
+        targets.append({id, seq});
+        descriptions.append(QStringLiteral("%1／%2　%3　%4")
+            .arg(id).arg(seq).arg(sessionValue(row, QStringLiteral("USER_NAME")),
+                sessionValue(row, QStringLiteral("TRANSACTION"))));
+    }
+    const QString target = rows.size() == 1 && rows.first() == sessions_->currentRow()
+        ? selectedSessionContext(targets.first().first)
+        : QStringLiteral("连接 %1，选中 %2 个会话（ID／序列号）\n%3")
+            .arg(profile_.name).arg(rows.size()).arg(descriptions.join(QLatin1Char('\n')));
+    const QString rawSql = sessionValue(rows.first(), QStringLiteral("SQL_TEXT")).simplified();
+    const QString sqlPreview = rows.size() > 1 || rawSql.isEmpty() ? QString()
+        : QStringLiteral("\n\nSQL 摘要：") + rawSql.left(240);
     const QString impact = closing
-        ? QStringLiteral("终止会话会断开连接，未提交事务通常会回滚。")
-        : QStringLiteral("只取消当前正在执行的操作，连接可以继续使用。");
+        ? QStringLiteral("终止会话将断开连接，未提交事务会回滚。")
+        : QStringLiteral("仅取消当前正在执行的操作，不主动断开连接。");
     if (MessagePrompt::show(QMessageBox::Question, this,
-            closing ? QStringLiteral("确认终止会话") : QStringLiteral("确认取消当前操作"),
-            QStringLiteral("%1\n%2\n\n当前／最近 SQL：\n%3\n\n继续？")
-                .arg(target, impact, sql.isEmpty() ? QStringLiteral("—") : sql),
+            closing ? QStringLiteral("终止会话") : QStringLiteral("取消会话操作"),
+            QStringLiteral("%1\n%2%3")
+                .arg(target, impact, sqlPreview),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::No,
-            closing ? QStringLiteral("终止会话") : QStringLiteral("取消操作"), QStringLiteral("保持会话不变"), QStringLiteral("返回")) != QMessageBox::Yes) return;
+            closing ? QStringLiteral("终止") : QStringLiteral("取消操作"),
+            closing ? QStringLiteral("取消") : QStringLiteral("返回"),
+            QStringLiteral("取消")) != QMessageBox::Yes) return;
     if (profile_.environment == ConnectionEnvironment::Production
         && MessagePrompt::show(QMessageBox::Warning, this, QStringLiteral("生产环境二次确认"),
-            QStringLiteral("%1\n这是生产环境。再次确认%2？")
-                .arg(target, closing ? QStringLiteral("终止该会话")
-                                     : QStringLiteral("取消该会话的当前操作")),
+            QStringLiteral("%1\n\n确认%2？")
+                .arg(target, closing ? QStringLiteral("终止所列生产会话")
+                                     : QStringLiteral("取消该生产会话操作")),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            closing ? QStringLiteral("终止会话") : QStringLiteral("取消操作"), QStringLiteral("保持会话不变"), QStringLiteral("返回")) != QMessageBox::Yes) return;
+            closing ? QStringLiteral("终止") : QStringLiteral("取消操作"),
+            closing ? QStringLiteral("取消") : QStringLiteral("返回"),
+            QStringLiteral("取消")) != QMessageBox::Yes) return;
+    if (sessionGeneration_ != generation || !isConnected() || isBusy()
+            || profile_.readOnly || !pendingProfile_.id.isEmpty()) {
+        sessionsState_->setText(QStringLiteral("连接或请求状态已变化，未执行会话操作。"));
+        return;
+    }
+    if (targets.size() > 1) batchTargets_ = targets;
     pendingSessionAction_ = action;
+    startSessionValidation(targets.first().first, targets.first().second);
+}
+
+QList<int> DbaDocumentWidget::selectedSessionRows() const {
+    QList<int> rows;
+    for (const auto& index : sessions_->selectionModel()->selectedRows())
+        if (!sessions_->isRowHidden(index.row())) rows.append(index.row());
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+bool DbaDocumentWidget::validSessionTarget(int row) const {
+    return matchesActiveSource(sessionSource_) && hasSessionSnapshot_ && sessionValue(row, QStringLiteral("SESS_ID")).toLongLong() > 0
+        && sessionValue(row, QStringLiteral("SESS_SEQ")).toLongLong() > 0
+        && sessionValue(row, QStringLiteral("IS_SELF")) == QStringLiteral("0");
+}
+
+void DbaDocumentWidget::finishBatchSession(const QString& outcome, bool stop) {
+    const auto target = batchTargets_.at(batchOutcomes_.size());
+    batchOutcomes_.append(QStringLiteral("%1／%2　%3").arg(target.first).arg(target.second).arg(outcome));
+    const int remaining = batchTargets_.size() - batchOutcomes_.size();
+    if (remaining && !stop && isConnected() && !profile_.readOnly && pendingProfile_.id.isEmpty()) {
+        const auto next = batchTargets_.at(batchOutcomes_.size());
+        pendingSessionAction_ = PendingSessionAction::CloseSession;
+        startSessionValidation(next.first, next.second);
+        return;
+    }
+    const QString summary = QStringLiteral("已处理 %1 个会话，剩余 %2 个未执行。")
+        .arg(batchOutcomes_.size()).arg(remaining);
+    const QString details = summary + QLatin1Char('\n') + batchOutcomes_.join(QLatin1Char('\n'));
+    batchTargets_.clear();
+    batchOutcomes_.clear();
+    pendingSessionAction_ = PendingSessionAction::None;
+    pendingSessionActionOutcome_ = summary;
+    sessionsState_->setText(summary);
+    updateActions();
+    MessagePrompt::show(QMessageBox::Information, this, QStringLiteral("批量终止结果"), details,
+        QMessageBox::Ok, QMessageBox::Ok, {}, {});
+    refreshSessions();
+}
+
+void DbaDocumentWidget::startSessionValidation(qint64 sessionId, qint64 sessionSeq) {
     pendingSessionId_ = sessionId;
     pendingSessionSeq_ = sessionSeq;
     sessionValidationMatched_ = false;
@@ -2776,8 +3007,11 @@ void DbaDocumentWidget::beginSessionAction(PendingSessionAction action) {
 
 void DbaDocumentWidget::beginLockSessionAction(
         PendingSessionAction action, bool blocker) {
-    const LockWaitRecord* record = selectedLockRecord();
-    if (record == nullptr || isBusy()) return;
+    const LockWaitRecord* selection = selectedLockRecord();
+    if (selection == nullptr || isBusy() || !matchesActiveSource(lockSource_)) return;
+    const LockWaitRecord target = *selection;
+    const auto* record = &target;
+    const quint64 epoch = lockSource_.epoch;
     if (profile_.readOnly) {
         QMessageBox::warning(this, QStringLiteral("只读连接"),
             QStringLiteral("当前连接设置为只读，不能取消操作或 Kill 会话。"));
@@ -2829,7 +3063,7 @@ void DbaDocumentWidget::beginLockSessionAction(
                     : QStringLiteral("确认取消阻塞操作"),
             prompt, QMessageBox::Yes | QMessageBox::No,
             QMessageBox::No,
-            closing ? QStringLiteral("终止会话") : QStringLiteral("取消操作"), QStringLiteral("保持会话不变"), QStringLiteral("返回")) != QMessageBox::Yes) return;
+            closing ? QStringLiteral("终止") : QStringLiteral("取消操作"), closing ? QStringLiteral("取消") : QStringLiteral("返回"), QStringLiteral("返回")) != QMessageBox::Yes) return;
     if (profile_.environment == ConnectionEnvironment::Production
             && MessagePrompt::show(QMessageBox::Warning, this, QStringLiteral("生产环境二次确认"),
                 QStringLiteral("这是生产环境。再次确认%1会话 %2？")
@@ -2837,8 +3071,14 @@ void DbaDocumentWidget::beginLockSessionAction(
                     .arg(sessionId),
                 QMessageBox::Yes | QMessageBox::No,
                 QMessageBox::No,
-            closing ? QStringLiteral("终止会话") : QStringLiteral("取消操作"), QStringLiteral("保持会话不变"), QStringLiteral("返回")) != QMessageBox::Yes) return;
+            closing ? QStringLiteral("终止") : QStringLiteral("取消操作"), closing ? QStringLiteral("取消") : QStringLiteral("返回"), QStringLiteral("返回")) != QMessageBox::Yes) return;
 
+    const auto* current = selectedLockRecord();
+    if (!matchesActiveSource(lockSource_) || lockSource_.epoch != epoch || isBusy() || profile_.readOnly
+            || !current || lockRecordKey(*current) != lockRecordKey(target)) {
+        lockState_->setText(QStringLiteral("连接或等待关系已变化，请重新选择目标。"));
+        return;
+    }
     locksTimer_->stop();
     pendingActionFromLocks_ = true;
     pendingSessionAction_ = action;
@@ -2859,6 +3099,12 @@ void DbaDocumentWidget::beginLockSessionAction(
 
 void DbaDocumentWidget::runValidatedSessionAction() {
     QLabel* stateLabel = pendingActionFromLocks_ ? lockState_ : sessionsState_;
+    if (!isConnected() || profile_.readOnly || !matchesActiveSource(pendingActionFromLocks_ ? lockSource_ : sessionSource_)) {
+        pendingSessionAction_ = PendingSessionAction::None;
+        stateLabel->setText(QStringLiteral("连接状态已变化，未发送会话操作。"));
+        if (!batchTargets_.isEmpty()) finishBatchSession(stateLabel->text(), true);
+        return;
+    }
     if (pendingSessionAction_ == PendingSessionAction::CancelOperation) {
         stateLabel->setText(QStringLiteral("正在发送取消操作请求…"));
         execute(Request::CancelSessionOperation,
@@ -2871,15 +3117,23 @@ void DbaDocumentWidget::runValidatedSessionAction() {
 
 void DbaDocumentWidget::handleState(SessionState state, const QString& detail) {
     state_ = state;
-    const QString shownConnection =
-        state == SessionState::Connecting && !pendingProfile_.name.isEmpty()
-        ? pendingProfile_.name : connectionDisplay();
-    context_->setText(QStringLiteral("连接：%1｜状态：%2｜独立 Session")
-        .arg(shownConnection, detail));
-    emit statusChanged(shownConnection, detail);
+    stateDetail_ = detail;
+    updateConnectionContext();
     updateActions();
     updateComparisonAction(false);
     refreshParametersAfterUpdate();
+}
+
+void DbaDocumentWidget::updateConnectionContext() {
+    const QString shownConnection =
+        state_ == SessionState::Connecting && !pendingProfile_.name.isEmpty()
+        ? pendingProfile_.name : connectionDisplay();
+    const QString instance = state_ != SessionState::Connecting && state_ != SessionState::Disconnected
+        && !databaseIdentity_.instanceName.isEmpty()
+        ? QStringLiteral("｜实例：%1").arg(databaseIdentity_.instanceName) : QString();
+    context_->setText(QStringLiteral("连接：%1%2｜状态：%3｜独立 Session")
+        .arg(shownConnection, instance, stateDetail_));
+    emit statusChanged(shownConnection, stateDetail_);
 }
 
 QueryBatch DbaDocumentWidget::presentSessionBatch(const QueryBatch& batch) {
@@ -2911,8 +3165,13 @@ QueryBatch DbaDocumentWidget::presentSessionBatch(const QueryBatch& batch) {
         const QString transactionId = source(row, QStringLiteral("TRX_ID"));
         const bool transaction = DbaDiagnostics::hasTransaction(transactionId);
         const bool self = source(row, QStringLiteral("IS_SELF")) == QStringLiteral("1");
-        const QString risk = DbaDiagnostics::sessionRisk(state, transactionId, self);
-        const QString riskOrder = risk == QStringLiteral("空闲有事务")
+        bool hasDuration = false;
+        const qint64 durationSec = source(row, QStringLiteral("DURATION_SEC")).trimmed().toLongLong(&hasDuration);
+        const QString risk = hasDuration
+            ? DbaDiagnostics::sessionRiskDiagnosis(state, transactionId, durationSec, self)
+            : DbaDiagnostics::sessionRisk(state, transactionId, self);
+        const QString riskOrder = risk == QStringLiteral("高危：长耗时运行")
+            ? QStringLiteral("05") : (risk == QStringLiteral("警告：空闲未提交事务") || risk == QStringLiteral("空闲有事务"))
             ? QStringLiteral("10") : risk == QStringLiteral("活动事务")
             ? QStringLiteral("20") : risk == QStringLiteral("等待中")
             ? QStringLiteral("30") : risk == QStringLiteral("活动")
@@ -2945,10 +3204,12 @@ QueryBatch DbaDocumentWidget::presentSessionBatch(const QueryBatch& batch) {
         const QString host = source(row, QStringLiteral("CLNT_HOST")).trimmed();
         const QString client = host.isEmpty() ? ip
             : ip.isEmpty() ? host : ip + QStringLiteral("／") + host;
+        const QString appName = source(row, QStringLiteral("APPNAME")).trimmed().isEmpty()
+            ? QStringLiteral("中间件/未知应用") : source(row, QStringLiteral("APPNAME"));
         QStringList values = {risk, change, sessionId,
             source(row, QStringLiteral("USER_NAME")), state,
             transaction ? transactionId : QStringLiteral("无事务"),
-            operation.operation, sql, client, source(row, QStringLiteral("APPNAME")),
+            operation.operation, sql, client, appName,
             elapsedSessionLabel(source(row, QStringLiteral("LAST_RECV_TIME")), now),
             elapsedSessionLabel(source(row, QStringLiteral("CREATE_TIME")), now), riskOrder};
         for (const QString& name : trailing) values.append(source(row, name));
@@ -2958,7 +3219,7 @@ QueryBatch DbaDocumentWidget::presentSessionBatch(const QueryBatch& batch) {
 }
 
 void DbaDocumentWidget::handleBatch(const QueryBatch& batch) {
-    if (!batch.query) return;
+    if (!batch.query || batch.identity.sessionEpoch != sessionGeneration_) return;
     bool continueFetching = true;
     if (request_ == Request::Sessions) {
         if (!DbaDiagnostics::appendSessionSnapshotBatch(
@@ -2977,6 +3238,7 @@ void DbaDocumentWidget::handleBatch(const QueryBatch& batch) {
                 .arg(pendingSessionRows_.size()));
         }
     } else if (request_ == Request::FullSessionSql) {
+        if (!matchesActiveSource(sessionSource_) || fullSqlSessionKey_ != selectedSessionKey()) return;
         if (!batch.rows.isEmpty() && !batch.rows.first().isEmpty()) {
             const QString fullSql = batch.rows.first().first();
             if (firstBatch_) sessionSql_->setPlainText(fullSql);
@@ -2984,6 +3246,9 @@ void DbaDocumentWidget::handleBatch(const QueryBatch& batch) {
             sessionsState_->setText(fullSql.isEmpty()
                 ? QStringLiteral("该会话没有可读取的完整 SQL。")
                 : QStringLiteral("已加载会话完整 SQL。"));
+        } else {
+            sessionSql_->setPlaceholderText(QStringLiteral("未找到该会话和序列对应的 SQL。"));
+            sessionsState_->setText(QStringLiteral("该会话已结束或当前没有可读取的 SQL。"));
         }
     } else if (request_ == Request::ValidateSession) {
         sessionValidationMatched_ = sessionValidationMatched_ || !batch.rows.isEmpty();
@@ -3728,11 +3993,11 @@ void DbaDocumentWidget::editEnvironmentParameter(const QString& name) {
                         enumeration ? options->currentData().toString() : input->text(), scope->currentText(),
                         DatabaseEnvironment::synchronizationDescription(parameter)),
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel,
-                QStringLiteral("执行修改"), QStringLiteral("取消"), QStringLiteral("保持原值")) != QMessageBox::Yes) return;
+                QStringLiteral("执行"), QStringLiteral("取消"), QStringLiteral("取消")) != QMessageBox::Yes) return;
         if (profile.environment == ConnectionEnvironment::Production && MessagePrompt::show(QMessageBox::Warning,
                 &dialog, QStringLiteral("生产环境二次确认"), QStringLiteral("再次确认修改生产实例 %1 的参数 %2？可能立即影响业务，不能依赖普通事务撤销。")
                     .arg(identity.instanceName, name), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel,
-                QStringLiteral("修改生产参数"), QStringLiteral("取消"), QStringLiteral("保持原值")) != QMessageBox::Yes) return;
+                QStringLiteral("执行"), QStringLiteral("取消"), QStringLiteral("取消")) != QMessageBox::Yes) return;
         dialog.accept();
     });
     update();
@@ -3762,54 +4027,20 @@ void DbaDocumentWidget::showEnvironmentDetails(QTableWidget* table, int row) {
         item.description = QStringLiteral("当前快照未返回此参数的实际值，不能直接修改；请核对目标版本和采集权限。");
     }
     const QString title = item.metadata.title.isEmpty() ? item.name : item.metadata.title;
-    const QString summary = DatabaseEnvironment::parameterSummary(item);
-    const QString details = table == environmentComparison_ ? comparisonDescriptions_.value(item.name)
-        : DatabaseEnvironment::parameterDetails(item);
-    const QString recommendation = item.metadata.recommendation.isEmpty()
-        ? QStringLiteral("请以当前达梦版本《配置文件说明》和实际负载验证结果为准。")
-        : item.metadata.recommendation;
-    const QString originalDescription = item.description.isEmpty()
-        ? QStringLiteral("当前版本未返回原始说明") : item.description;
-    const QString source = DatabaseEnvironment::parameterSourceDescription(item);
-    const QString sourceSummary = item.metadata.source.trimmed().isEmpty()
-        ? QStringLiteral("达梦 V$DM_INI（当前值与配置层级）")
-        : item.metadata.source.section(QChar(0xFF1B), 0, 0).trimmed();
-    const QString modification =
-        DatabaseEnvironment::parameterModificationDescription(item);
-    const QString modificationTemplate =
-        DatabaseEnvironment::parameterModificationTemplate(item);
-    const QString state = item.statusLabel();
-    QString body = summary;
-    if (!details.isEmpty() && details != summary) body += QStringLiteral("\n\n%1").arg(details);
+    const QString caption = title == item.name ? title : QStringLiteral("%1（%2）").arg(title, item.name);
+    QString purpose = item.metadata.description.trimmed();
+    if (purpose.isEmpty()) purpose = item.description.trimmed();
+    if (purpose.isEmpty() || purpose == item.name) purpose = DatabaseEnvironment::parameterSummary(item);
+    const QString detail = item.metadata.details.trimmed();
+    if (!detail.isEmpty() && !purpose.contains(detail)) purpose += QStringLiteral("\n\n") + detail;
+    const QString modificationTemplate = DatabaseEnvironment::parameterModificationTemplate(item);
     const auto rawValue = [](const QString& value) {
         return value.isEmpty() ? QStringLiteral("空值／未返回（待核对）") : value;
     };
-    const QString informativeText = QStringLiteral(
-        "状态：%1　分类：%2　变更方式：%3\n当前值：%4\n\n"
-        "参数来源：%5\n\n修改方法：%6\n\n调整建议：%7")
-        .arg(state, item.metadata.category,
-            DatabaseEnvironment::effectiveChangePolicyLabel(item),
-            observedParameterValue(item.metadata.format, item.currentValue),
-            sourceSummary, modification, recommendation);
-    const QString technicalDetails = QStringLiteral(
-        "数据库原始说明：%1\n\n原始当前值：%2\n会话值：%3\n文件值：%4\n默认值：%5\n"
-        "最小值：%6\n最大值：%7\n参数类型：%8\n原始模块：%9")
-        .arg(originalDescription, rawValue(item.currentValue), rawValue(item.sessionValue),
-             rawValue(item.fileValue), rawValue(item.defaultValue),
-             rawValue(item.minimumValue), rawValue(item.maximumValue),
-             rawValue(item.parameterType), rawValue(item.module))
-        + QStringLiteral(
-            "\n\n空值说明：当前驱动／查询结果无法区分数据库空值、空白值和未返回值，请以当前实例查询结果核对。"
-            "\n\n来源明细：\n%1\n\n修改模板（仅复制，不会自动执行）：\n%2\n\n"
-            "执行前检查：替换 <NEW_VALUE>；核对取值范围、DBA 权限、实例版本和重启要求；"
-            "生产环境先备份并走变更审批。")
-            .arg(source, modificationTemplate);
-    const QString copyableDetails = QStringLiteral(
-        "参数说明：%1（%2）\n\n%3\n\n%4\n\n技术明细：\n%5")
-        .arg(title, item.name, body, informativeText, technicalDetails);
+    QStringList copySections{QStringLiteral("参数说明：") + caption, QStringLiteral("分类：") + item.metadata.category};
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("parameterDetailsDialog"));
-    dialog.setWindowTitle(QStringLiteral("参数说明：%1（%2）").arg(title, item.name));
+    dialog.setWindowTitle(QStringLiteral("参数说明：") + caption);
     dialog.setModal(true);
     dialog.setWindowFlags(dialog.windowFlags() | Qt::WindowCloseButtonHint);
     dialog.resize(820, 700);
@@ -3838,7 +4069,7 @@ void DbaDocumentWidget::showEnvironmentDetails(QTableWidget* table, int row) {
     titleLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     titleLayout->addWidget(titleLabel);
     auto* nameLabel = new QLabel(
-        QStringLiteral("%1 · %2").arg(item.name, item.metadata.category), heading);
+        title == item.name ? item.metadata.category : QStringLiteral("%1 · %2").arg(item.name, item.metadata.category), heading);
     nameLabel->setObjectName(QStringLiteral("parameterDetailsSubtitle"));
     nameLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     titleLayout->addWidget(nameLabel);
@@ -3855,34 +4086,9 @@ void DbaDocumentWidget::showEnvironmentDetails(QTableWidget* table, int row) {
     contentLayout->setContentsMargins(4, 4, 12, 4);
     contentLayout->setSpacing(18);
 
-    auto* summaryPanel = new QWidget(content);
-    summaryPanel->setObjectName(QStringLiteral("parameterDetailsSummary"));
-    auto* summaryLayout = new QGridLayout(summaryPanel);
-    summaryLayout->setContentsMargins(12, 10, 12, 10);
-    summaryLayout->setHorizontalSpacing(16);
-    summaryLayout->setVerticalSpacing(6);
-    const auto addMeta = [&summaryLayout](int rowIndex, const QString& label,
-                                            const QString& value) {
-        auto* keyLabel = new QLabel(label);
-        keyLabel->setObjectName(QStringLiteral("parameterDetailsMetaLabel"));
-        auto* valueLabel = new QLabel(value.isEmpty() ? QStringLiteral("—") : value);
-        valueLabel->setObjectName(QStringLiteral("parameterDetailsMetaValue"));
-        valueLabel->setWordWrap(true);
-        valueLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        summaryLayout->addWidget(keyLabel, rowIndex, 0);
-        summaryLayout->addWidget(valueLabel, rowIndex, 1);
-    };
-    addMeta(0, QStringLiteral("状态"), state);
-    addMeta(1, QStringLiteral("当前值"),
-        observedParameterValue(item.metadata.format, item.currentValue));
-    addMeta(2, QStringLiteral("变更方式"),
-        DatabaseEnvironment::effectiveChangePolicyLabel(item));
-    addMeta(3, QStringLiteral("参数来源"), sourceSummary);
-    summaryLayout->setColumnStretch(1, 1);
-    contentLayout->addWidget(summaryPanel);
-
-    const auto addSection = [&contentLayout](const QString& headingText,
-                                               const QString& text) {
+    const auto addSection = [&copySections](QVBoxLayout* layout, const QString& headingText, const QString& text) {
+        if (text.trimmed().isEmpty()) return;
+        copySections.append(headingText + QLatin1Char('\n') + text);
         auto* section = new QWidget();
         section->setObjectName(QStringLiteral("parameterDetailsSection"));
         auto* sectionLayout = new QVBoxLayout(section);
@@ -3898,35 +4104,94 @@ void DbaDocumentWidget::showEnvironmentDetails(QTableWidget* table, int row) {
         textLabel->setTextInteractionFlags(
             Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
         sectionLayout->addWidget(textLabel);
-        contentLayout->addWidget(section);
+        layout->addWidget(section);
     };
-    addSection(QStringLiteral("参数说明"), body);
-    addSection(QStringLiteral("修改方法"), modification);
-    addSection(QStringLiteral("调整建议"), recommendation);
+    addSection(contentLayout, QStringLiteral("参数作用"), purpose);
+    if (!item.common && !item.name.isEmpty()) {
+        const QString manualUrl = QStringLiteral("https://eco.dameng.com/document/dm/zh-cn/pm/physical-storage.html#:~:text=")
+            + QString::fromLatin1(QUrl::toPercentEncoding(item.name));
+        auto* manualLink = new QLabel(QStringLiteral("<a href=\"%1\">在 DM8 官方手册中查阅 %2</a>")
+            .arg(manualUrl.toHtmlEscaped(), item.name.toHtmlEscaped()), content);
+        manualLink->setTextInteractionFlags(Qt::TextBrowserInteraction);
+        manualLink->setOpenExternalLinks(true);
+        contentLayout->addWidget(manualLink);
+        copySections.append(QStringLiteral("DM8 官方手册：") + manualUrl);
+    }
+
+    auto* summaryPanel = new QWidget(content);
+    summaryPanel->setObjectName(QStringLiteral("parameterDetailsSummary"));
+    auto* summaryLayout = new QGridLayout(summaryPanel);
+    summaryLayout->setContentsMargins(12, 10, 12, 10);
+    summaryLayout->setHorizontalSpacing(16);
+    summaryLayout->setVerticalSpacing(6);
+    QStringList metaLines;
+    const auto addMeta = [&summaryLayout, &metaLines](int rowIndex, const QString& label,
+                                            const QString& value) {
+        metaLines.append(label + QStringLiteral("：") + value);
+        auto* keyLabel = new QLabel(label);
+        keyLabel->setObjectName(QStringLiteral("parameterDetailsMetaLabel"));
+        auto* valueLabel = new QLabel(value.isEmpty() ? QStringLiteral("—") : value);
+        valueLabel->setObjectName(QStringLiteral("parameterDetailsMetaValue"));
+        valueLabel->setTextFormat(Qt::PlainText);
+        valueLabel->setWordWrap(true);
+        valueLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        summaryLayout->addWidget(keyLabel, rowIndex, 0);
+        summaryLayout->addWidget(valueLabel, rowIndex, 1);
+    };
+    const auto valueText = [&](const QString& value) {
+        const auto index = item.metadata.choices.indexOf(value);
+        const QString label = item.metadata.choiceLabels.value(index);
+        return label.isEmpty() ? observedParameterValue(item.metadata.format, value)
+                               : QStringLiteral("%1（%2）").arg(value, label);
+    };
+    addMeta(0, QStringLiteral("当前系统值"), valueText(item.currentValue));
+    addMeta(1, QStringLiteral("当前会话值"), valueText(item.sessionValue));
+    addMeta(2, QStringLiteral("文件值"), valueText(item.fileValue));
+    addMeta(3, QStringLiteral("版本默认值"), valueText(item.defaultValue));
+    addMeta(4, QStringLiteral("状态"), item.statusLabel());
+    addMeta(5, QStringLiteral("变更方式"), DatabaseEnvironment::effectiveChangePolicyLabel(item));
+    copySections.append(metaLines.join(QLatin1Char('\n')));
+    summaryLayout->setColumnStretch(1, 1);
+    contentLayout->addWidget(summaryPanel);
+
+    if (table == environmentComparison_) addSection(contentLayout, QStringLiteral("环境对比"), nameItem->data(Qt::UserRole).toString());
+    addSection(contentLayout, QStringLiteral("修改方法"), DatabaseEnvironment::parameterModificationDescription(item));
+    addSection(contentLayout, QStringLiteral("调整建议"), item.metadata.recommendation);
 
     auto* technicalPanel = new QWidget(content);
     technicalPanel->setObjectName(QStringLiteral("parameterDetailsTechnicalPanel"));
     auto* technicalLayout = new QVBoxLayout(technicalPanel);
     technicalLayout->setContentsMargins(0, 0, 0, 0);
     technicalLayout->setSpacing(4);
-    auto* technicalHeading = new QLabel(QStringLiteral("技术明细"), technicalPanel);
-    technicalHeading->setObjectName(QStringLiteral("parameterDetailsSectionHeading"));
-    technicalLayout->addWidget(technicalHeading);
+    auto* toggle = new QToolButton(content);
+    toggle->setText(QStringLiteral("技术明细与查询／修改模板"));
+    toggle->setCheckable(true);
+    toggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    toggle->setArrowType(Qt::RightArrow);
+    contentLayout->addWidget(toggle, 0, Qt::AlignLeft);
+    technicalPanel->hide();
+    connect(toggle, &QToolButton::toggled, technicalPanel, [technicalPanel, toggle](bool expanded) {
+        technicalPanel->setVisible(expanded);
+        toggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+    });
     auto* technicalGrid = new QGridLayout();
     technicalGrid->setHorizontalSpacing(16);
     technicalGrid->setVerticalSpacing(8);
-    const QList<QPair<QString, QString>> technicalValues{
-        {QStringLiteral("数据库原始说明"), originalDescription},
-        {QStringLiteral("原始当前值"), rawValue(item.currentValue)},
-        {QStringLiteral("会话值"), rawValue(item.sessionValue)},
-        {QStringLiteral("文件值"), rawValue(item.fileValue)},
-        {QStringLiteral("默认值"), rawValue(item.defaultValue)},
+    QList<QPair<QString, QString>> technicalValues{
         {QStringLiteral("最小值"), rawValue(item.minimumValue)},
         {QStringLiteral("最大值"), rawValue(item.maximumValue)},
         {QStringLiteral("参数类型"), rawValue(item.parameterType)},
-        {QStringLiteral("原始模块"), rawValue(item.module)}};
+        {QStringLiteral("原始模块"), rawValue(item.module)},
+        {QStringLiteral("同步规则"), DatabaseEnvironment::synchronizationDescription(item)}};
+    if (!item.description.isEmpty() && !purpose.contains(item.description.trimmed()))
+        technicalValues.append({QStringLiteral("实例说明"), item.description});
+    if (!item.currentValue.isEmpty() && !valueText(item.currentValue).contains(item.currentValue))
+        technicalValues.append({QStringLiteral("原始当前值"), item.currentValue});
+    QStringList technicalLines;
     for (int rowIndex = 0; rowIndex < technicalValues.size(); ++rowIndex) {
-        auto* label = new QLabel(technicalValues.at(rowIndex).first, technicalPanel);
+        const auto& field = technicalValues.at(rowIndex);
+        technicalLines.append(field.first + QStringLiteral("：") + field.second);
+        auto* label = new QLabel(field.first, technicalPanel);
         label->setObjectName(QStringLiteral("parameterDetailsMetaLabel"));
         label->setAlignment(Qt::AlignLeft | Qt::AlignTop);
         auto* value = new QLabel(technicalValues.at(rowIndex).second, technicalPanel);
@@ -3939,18 +4204,24 @@ void DbaDocumentWidget::showEnvironmentDetails(QTableWidget* table, int row) {
     technicalGrid->setColumnStretch(1, 1);
     technicalLayout->addLayout(technicalGrid);
     contentLayout->addWidget(technicalPanel);
-    addSection(QStringLiteral("来源明细"), source);
+    copySections.append(QStringLiteral("技术明细\n") + technicalLines.join(QLatin1Char('\n')));
+    if (item.currentValue.isEmpty() || item.sessionValue.isEmpty() || item.fileValue.isEmpty()
+            || item.defaultValue.isEmpty() || item.minimumValue.isEmpty() || item.maximumValue.isEmpty()
+            || item.parameterType.isEmpty() || item.module.isEmpty())
+        addSection(technicalLayout, QStringLiteral("空值说明"), observedParameterValueToolTip(QString()));
+    addSection(technicalLayout, QStringLiteral("来源明细"), DatabaseEnvironment::parameterSourceDescription(item));
     auto* templateHeading = new QLabel(QStringLiteral("查询／修改模板（仅复制，不自动执行）"), content);
     templateHeading->setObjectName(QStringLiteral("parameterDetailsSectionHeading"));
-    contentLayout->addWidget(templateHeading);
+    technicalLayout->addWidget(templateHeading);
     auto* technicalText = new QLabel(modificationTemplate, content);
     technicalText->setObjectName(QStringLiteral("parameterDetailsTechnical"));
     technicalText->setTextFormat(Qt::PlainText);
     technicalText->setFont(Theme::editorFont());
     technicalText->setWordWrap(true);
     technicalText->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    contentLayout->addWidget(technicalText);
-    addSection(QStringLiteral("执行前检查"), QStringLiteral(
+    technicalLayout->addWidget(technicalText);
+    copySections.append(templateHeading->text() + QLatin1Char('\n') + modificationTemplate);
+    addSection(technicalLayout, QStringLiteral("执行前检查"), QStringLiteral(
         "替换 <NEW_VALUE>；核对取值范围、DBA 权限、实例版本和重启要求；生产环境先备份并走变更审批。"));
     contentLayout->addStretch(1);
     contentScroll->setWidget(content);
@@ -3980,7 +4251,7 @@ void DbaDocumentWidget::showEnvironmentDetails(QTableWidget* table, int row) {
     QObject::connect(buttonBox, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttonBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QObject::connect(copyDetails, &QPushButton::clicked, &dialog, [&, feedback]() {
-        QApplication::clipboard()->setText(copyableDetails);
+        QApplication::clipboard()->setText(copySections.join(QStringLiteral("\n\n")));
         feedback->setText(QStringLiteral("已复制 %1 的完整参数说明。").arg(item.name));
         parametersState_->setText(QStringLiteral("已复制 %1 的完整参数说明。").arg(item.name));
     });
@@ -4096,6 +4367,7 @@ void DbaDocumentWidget::renderEnvironmentComparison() {
             auto* item = new QTableWidgetItem(values[column]);
             item->setToolTip(column == 2 || column == 7 ? difference.details : values[column]);
             if (column == 0) item->setData(Qt::UserRole, static_cast<int>(difference.severity));
+            if (column == 1) item->setData(Qt::UserRole, difference.comparisonContext);
             environmentComparison_->setItem(row, column, item);
         }
     }
@@ -4261,9 +4533,14 @@ void DbaDocumentWidget::showRequestFailure(Request request, const QString& messa
             || request == Request::CancelSessionOperation
             || request == Request::CloseSession
             || request == Request::VerifyClosedSession) {
-        sessionsState_->setText(detail);
+        sessionsState_->setText(request == Request::Sessions
+            ? QStringLiteral("%1 查询失败：%2。%3").arg(profile_.name, failure,
+                sessionSource_.description.isEmpty() ? QStringLiteral("尚无成功快照。")
+                    : QStringLiteral("保留") + sessionSource_.description) : detail);
     } else if (request == Request::LocksDetailed || request == Request::Locks) {
-        lockState_->setText(detail);
+        lockState_->setText(QStringLiteral("%1 查询失败：%2。%3").arg(profile_.name, failure,
+            lockSource_.description.isEmpty() ? QStringLiteral("尚无成功快照。")
+                : QStringLiteral("保留") + lockSource_.description));
         if (lockRecords_.isEmpty()) {
             lockEmptyTitle_->setText(QStringLiteral("锁等待查询失败"));
             lockEmptyDetail_->setText(QStringLiteral("%1\n本次未取得新快照，不能据此判断没有等待；请重试。").arg(failure));
@@ -4441,6 +4718,7 @@ void DbaDocumentWidget::applySessionFilters() {
     const int stateColumn = sessionColumn(QStringLiteral("STATE"));
     const int ipColumn = sessionColumn(QStringLiteral("CLNT_IP"));
     const int appColumn = sessionColumn(QStringLiteral("APPNAME"));
+    const int sqlColumn = sessionColumn(QStringLiteral("SQL_TEXT"));
     const int portColumn = sessionColumn(QStringLiteral("PORT_TYPE"));
     const int transactionColumn = sessionColumn(QStringLiteral("TRX_ID"));
     const int changeColumn = sessionColumn(QStringLiteral("CHANGE"));
@@ -4455,6 +4733,7 @@ void DbaDocumentWidget::applySessionFilters() {
         const QString rowState = value(row, stateColumn);
         const QString rowIp = value(row, ipColumn);
         const QString rowApp = value(row, appColumn);
+        const QString rowSql = value(row, sqlColumn);
         const bool transaction = DbaDiagnostics::hasTransaction(
             value(row, transactionColumn));
         const bool presetMatches = preset == QStringLiteral("all")
@@ -4469,22 +4748,25 @@ void DbaDocumentWidget::applySessionFilters() {
             || (preset == QStringLiteral("client")
                 && DbaDiagnostics::isGzydDmToolsApplication(rowApp))
             || (preset == QStringLiteral("currentUser")
-                && rowUser.compare(profile_.user, Qt::CaseInsensitive) == 0);
+                && rowUser.compare(sessionSource_.user, Qt::CaseInsensitive) == 0);
+        const QString sqlKeyword = sessionSqlFilter_ ? sessionSqlFilter_->text().trimmed() : QString();
         bool show = (user.isEmpty() || rowUser.compare(user, Qt::CaseInsensitive) == 0)
             && (state.isEmpty() || rowState.compare(state, Qt::CaseInsensitive) == 0)
             && rowIp.contains(sessionIpFilter_->text().trimmed(), Qt::CaseInsensitive)
             && rowApp.contains(sessionAppFilter_->text().trimmed(), Qt::CaseInsensitive)
+            && (sqlKeyword.isEmpty() || rowSql.contains(sqlKeyword, Qt::CaseInsensitive))
             && presetMatches
             && (!userSessionsOnly_->isChecked()
                 || (!rowUser.trimmed().isEmpty() && value(row, portColumn) != QStringLiteral("12")))
             && (!currentUserOnly_->isChecked()
-                || rowUser.compare(profile_.user, Qt::CaseInsensitive) == 0)
+                || rowUser.compare(sessionSource_.user, Qt::CaseInsensitive) == 0)
             && (!hideClientSessions_->isChecked()
                 || !DbaDiagnostics::isGzydDmToolsApplication(rowApp));
         sessions_->setRowHidden(row, !show);
         if (show) ++visible;
     }
     updateSessionSummary();
+    updateActions();
     if (request_ == Request::None || request_ == Request::Sessions) {
         const QString changes = compareSessionSnapshot_
             ? QStringLiteral("｜本次新增 %1、变化 %2、结束 %3。")
@@ -4525,8 +4807,8 @@ void DbaDocumentWidget::updateSessionSummary() {
         .arg(sessions_->rowCount()).arg(active).arg(transactions)
         .arg(idleTransactions).arg(client)
         .arg(sessionNewCount_ + sessionChangedCount_)
-        .arg(sessionLastRefresh_.isEmpty()
-            ? QString() : QStringLiteral("｜更新 %1").arg(sessionLastRefresh_)));
+        .arg(sessionSource_.description.isEmpty()
+            ? QString() : QStringLiteral("<br>%1").arg(sessionSource_.description.toHtmlEscaped())));
 }
 
 void DbaDocumentWidget::commitSessionSnapshot() {
@@ -4541,6 +4823,20 @@ void DbaDocumentWidget::commitSessionSnapshot() {
     raw.columns = pendingSessionColumns_;
     raw.rows = pendingSessionRows_;
     const QueryBatch presented = presentSessionBatch(raw);
+    const bool sameSource = matchesActiveSource(sessionSource_);
+    const QString current = sameSource ? selectedSessionKey() : QString();
+    QSet<QString> selected;
+    if (sameSource) {
+        for (int row : selectedSessionRows()) {
+            selected.insert(sessionValue(row, QStringLiteral("SESS_ID")) + QLatin1Char(':')
+                + sessionValue(row, QStringLiteral("SESS_SEQ")));
+        }
+    }
+    sessionSource_ = sampledSource();
+    if (!sameSource) {
+        sessions_->setCurrentItem(nullptr);
+        sessions_->clearSelection();
+    }
     populate(sessions_, presented, false);
 
     const QHash<QString, QString> sessionHeaders = {
@@ -4655,7 +4951,7 @@ void DbaDocumentWidget::commitSessionSnapshot() {
     pendingSessionColumns_.clear();
     pendingSessionRows_.clear();
     finalizeSessionSnapshot();
-    restoreSessionContext();
+    restoreSessionContext(selected, current);
     applyPendingSessionActionOutcome(false);
 }
 
@@ -4675,7 +4971,6 @@ void DbaDocumentWidget::finalizeSessionSnapshot() {
         sessionNewCount_ = 0;
         sessionChangedCount_ = 0;
     }
-    sessionLastRefresh_ = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
     applySessionFilters();
     if (!sessionMissingFields_.isEmpty()) {
         sessionsState_->setText(QStringLiteral(
@@ -4692,11 +4987,11 @@ void DbaDocumentWidget::applyPendingSessionActionOutcome(bool lockPage) {
     pendingSessionOutcomeForLocks_ = false;
 }
 
-void DbaDocumentWidget::restoreSessionContext() {
+void DbaDocumentWidget::restoreSessionContext(const QSet<QString>& selected, const QString& current) {
     if (sessionSortColumn_ >= 0 && sessionSortColumn_ < sessions_->columnCount()) {
         sessions_->sortItems(sessionSortColumn_, sessionSortOrder_);
     }
-    if (!sessionSelectionKey_.isEmpty()) {
+    if (!selected.isEmpty()) {
         const int idColumn = sessionColumn(QStringLiteral("SESS_ID"));
         const int sequenceColumn = sessionColumn(QStringLiteral("SESS_SEQ"));
         for (int row = 0; row < sessions_->rowCount(); ++row) {
@@ -4707,13 +5002,16 @@ void DbaDocumentWidget::restoreSessionContext() {
             const QString key = QStringLiteral("%1:%2")
                 .arg(sessions_->item(row, idColumn)->text(),
                     sessions_->item(row, sequenceColumn)->text());
-            if (key == sessionSelectionKey_) {
-                sessions_->setCurrentCell(row, idColumn);
-                break;
-            }
+            if (!selected.contains(key)) continue;
+            const QModelIndex index = sessions_->model()->index(row, idColumn);
+            sessions_->selectionModel()->select(index, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+            if (key == current || sessions_->currentRow() < 0)
+                sessions_->setCurrentCell(row, idColumn, QItemSelectionModel::NoUpdate);
         }
     }
     sessions_->verticalScrollBar()->setValue(sessionScrollValue_);
+    updateSessionDetails();
+    updateActions();
 }
 
 QString DbaDocumentWidget::selectedRole() const {
@@ -4813,45 +5111,41 @@ void DbaDocumentWidget::updateActions() {
             : loading ? QStringLiteral("正在刷新…")
             : important ? notice : QString());
     }
-    bool validTarget = false;
-    bool cancellableTarget = false;
     const int row = sessions_->currentRow();
-    const int idColumn = sessionColumn(QStringLiteral("SESS_ID"));
-    const int selfColumn = sessionColumn(QStringLiteral("IS_SELF"));
-    if (row >= 0 && idColumn >= 0 && selfColumn >= 0) {
-        const QTableWidgetItem* idItem = sessions_->item(row, idColumn);
-        const QTableWidgetItem* selfItem = sessions_->item(row, selfColumn);
-        bool parsed = false;
-        const qint64 id = idItem == nullptr ? 0 : idItem->text().toLongLong(&parsed);
-        validTarget = parsed && id > 0 && selfItem != nullptr
-            && selfItem->text() != QStringLiteral("1");
-        const QString state = selectedSessionValue(QStringLiteral("STATE"));
-        cancellableTarget = state == QStringLiteral("ACTIVE")
-            || state == QStringLiteral("PENDING");
-    }
-    const bool writableTarget = idle && validTarget && !shownProfile.readOnly;
-    const bool readableTarget = idle && row >= 0 && idColumn >= 0;
-    loadSessionSql_->setEnabled(idle && row >= 0 && idColumn >= 0);
+    const auto selected = selectedSessionRows();
+    const bool validTarget = !selected.isEmpty() && std::all_of(selected.cbegin(), selected.cend(),
+        [this](int targetRow) { return validSessionTarget(targetRow); });
+    const bool writableTarget = idle && validTarget && !shownProfile.readOnly && pendingProfile_.id.isEmpty();
+    const QString state = selectedSessionValue(QStringLiteral("STATE"));
+    const bool sessionCurrent = matchesActiveSource(sessionSource_);
+    loadSessionSql_->setEnabled(idle && sessionCurrent && !selectedSessionKey().isEmpty());
     openSessionLocks_->setEnabled(idle);
-    cancelSessionOperation_->setEnabled(writableTarget && cancellableTarget);
+    cancelSessionOperation_->setEnabled(writableTarget && selected.size() == 1 && selected.first() == row
+        && (state == QStringLiteral("ACTIVE") || state == QStringLiteral("PENDING")));
     closeSession_->setEnabled(writableTarget);
-    copySessionSummary_->setEnabled(readableTarget);
-    sessionActionMenu_->setEnabled(readableTarget);
-    sessionActionMenu_->setToolTip(!idle
+    closeSession_->setText(selected.size() > 1 ? QStringLiteral("终止会话（%1）").arg(selected.size())
+                                              : QStringLiteral("终止会话"));
+    const QString actionHint = !idle
         ? QStringLiteral("等待当前请求完成后操作会话。")
-        : !readableTarget ? QStringLiteral("请选择一个会话。")
-        : shownProfile.readOnly ? QStringLiteral("可复制诊断摘要；只读连接不能取消或终止会话。")
-        : !validTarget ? QStringLiteral("可复制诊断摘要；当前管理会话不能取消或终止。")
-        : QStringLiteral("复制诊断摘要，或取消／终止选中会话。"));
+        : selected.isEmpty() ? QStringLiteral("请选择会话。")
+        : shownProfile.readOnly ? QStringLiteral("只读连接不能取消或终止会话。")
+        : !validTarget ? QStringLiteral("选区包含当前管理会话或身份不完整的会话。") : QString();
+    closeSession_->setToolTip(actionHint.isEmpty()
+        ? QStringLiteral("断开选中会话连接；未提交事务通常会回滚。") : actionHint);
+    cancelSessionOperation_->setToolTip(actionHint.isEmpty()
+        ? QStringLiteral("只取消正在执行的操作，不主动断开连接。") : actionHint);
     const bool hasSessionSql = !sessionSql_->toPlainText().trimmed().isEmpty();
     copySessionSql_->setEnabled(hasSessionSql);
-    openSessionSql_->setEnabled(hasSessionSql);
+    openSessionSql_->setEnabled(hasSessionSql && sessionCurrent);
+    if (explainSessionSql_ != nullptr) explainSessionSql_->setEnabled(hasSessionSql && sessionCurrent);
     const LockWaitRecord* lockRecord = selectedLockRecord();
     const bool hasLockRecord = lockRecord != nullptr;
     copyLockDetails_->setEnabled(hasLockRecord);
-    openBlockerSql_->setEnabled(hasLockRecord
+    const bool lockCurrent = matchesActiveSource(lockSource_);
+    exportLockReport_->setEnabled(!lockSource_.description.isEmpty());
+    openBlockerSql_->setEnabled(hasLockRecord && lockCurrent
         && !lockRecord->blockerSql.trimmed().isEmpty());
-    openWaiterSql_->setEnabled(hasLockRecord
+    openWaiterSql_->setEnabled(hasLockRecord && lockCurrent
         && !lockRecord->waiterSql.trimmed().isEmpty());
     const bool validBlocker = hasLockRecord
         && lockRecord->blockerSessionId > 0
@@ -4865,7 +5159,7 @@ void DbaDocumentWidget::updateActions() {
         && lockRecord->blockerTransactionId > 0
         && lockRecord->waiterTransactionId > 0
         && !lockRecord->waiterIsSelf;
-    const bool writableLockTarget = idle && !shownProfile.readOnly;
+    const bool writableLockTarget = idle && lockCurrent && !shownProfile.readOnly;
     const bool blockerActive = hasLockRecord
         && (lockRecord->blockerState == QStringLiteral("ACTIVE")
             || lockRecord->blockerState == QStringLiteral("PENDING"));

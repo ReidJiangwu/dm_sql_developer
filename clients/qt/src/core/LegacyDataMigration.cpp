@@ -351,7 +351,7 @@ Plan plan(const Request& request, const QString& stage = QStringLiteral("扫描�
                 || relative.startsWith(QStringLiteral("config/"), Qt::CaseInsensitive)
                 || relative.compare(QStringLiteral("dm-services"), Qt::CaseInsensitive) == 0
                 || relative.startsWith(QStringLiteral("dm-services/"), Qt::CaseInsensitive);
-            if (!request.includeHistoricalFiles && !configuration) continue;
+            if (!configuration) continue;
             if (linked(info)) { view.error = QStringLiteral("旧数据中存在链接，未迁移：%1").arg(info.filePath()); return result; }
             if (info.isDir()) { directories.append(info.filePath()); continue; }
             if (!info.isFile() || !info.isReadable()) { view.error = QStringLiteral("旧数据无法读取：%1").arg(info.filePath()); return result; }
@@ -426,7 +426,7 @@ Plan plan(const Request& request, const QString& stage = QStringLiteral("扫描�
         QSettings target(settingsPath(view.destination), QSettings::IniFormat);
         target.setFallbacksEnabled(false);
         for (const auto& key : source.allKeys()) {
-            if (!request.includeHistoricalFiles && !isConfigurationSetting(key)) {
+            if (!isConfigurationSetting(key)) {
                 ++view.skippedHistoricalSettings; continue;
             }
             if (target.contains(key)) {

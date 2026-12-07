@@ -95,12 +95,13 @@ InvalidObjectsWidget::InvalidObjectsWidget(
     filters->addWidget(luNameFilter_);
     packageSuffixFilter_ = new QComboBox(controlsPane);
     packageSuffixFilter_->setObjectName(QStringLiteral("invalidObjectPackageSuffixFilter"));
-    packageSuffixFilter_->addItem(QStringLiteral("全部包后缀"), QString());
-    packageSuffixFilter_->addItem(QStringLiteral("API 包"), QStringLiteral("_API"));
-    packageSuffixFilter_->addItem(QStringLiteral("SVC 包"), QStringLiteral("_SVC"));
+    packageSuffixFilter_->addItem(QStringLiteral("全部"), QString());
+    packageSuffixFilter_->addItem(QStringLiteral("API"), QStringLiteral("_API"));
+    packageSuffixFilter_->addItem(QStringLiteral("SVC"), QStringLiteral("_SVC"));
+    packageSuffixFilter_->addItem(QStringLiteral("RPI"), QStringLiteral("_RPI"));
     packageSuffixFilter_->setAccessibleName(QStringLiteral("包名后缀"));
     packageSuffixFilter_->setToolTip(QStringLiteral(
-        "仅匹配以 _API 或 _SVC 结尾的包规范及包体，不区分大小写；与其他条件同时生效。"));
+        "仅匹配以 _API、_SVC 或 _RPI 结尾的包规范及包体，不区分大小写；与其他条件同时生效。"));
     packageSuffixFilter_->setMinimumWidth(112);
     packageSuffixFilter_->setMaximumWidth(140);
     filters->addWidget(packageSuffixFilter_);

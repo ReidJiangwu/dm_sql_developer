@@ -7,31 +7,62 @@ extern "C" {
 #include <DPIucode.h>
 }
 #include <QByteArray>
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QString>
+#include <atomic>
 #include <cstdint>
 
 namespace reid::data {
 
-// Encoding failures happen before DPI sees SQL. Keep their diagnostics local
-// to this worker thread and statement, and discard them with their SQL buffer.
+// Encoding failures happen before DPI sees SQL. Keep their diagnostics keyed
+// by statement handle instead of MinGW thread_local QString, which can crash
+// in __cxa_thread_atexit when worker threads exit on Windows.
 struct SqlEncodingDiagnostic {
     dhandle statement = nullptr;
     const void* owner = nullptr;
     QString message;
 };
-// Keep the per-thread diagnostic behind a function-local TLS object. MinGW's
-// linker can emit duplicate TLS initialization functions for an inline
-// namespace-scope variable when this header is included by multiple targets.
-inline SqlEncodingDiagnostic& sqlEncodingDiagnostic() {
-    static thread_local SqlEncodingDiagnostic diagnostic;
-    return diagnostic;
+
+struct SqlEncodingDiagnosticStore {
+    QMutex mutex;
+    QHash<dhandle, SqlEncodingDiagnostic> entries;
+    std::atomic<int> count{0};
+};
+
+inline SqlEncodingDiagnosticStore& sqlEncodingDiagnosticStore() {
+    static SqlEncodingDiagnosticStore* store = new SqlEncodingDiagnosticStore();
+    return *store;
+}
+
+inline void recordSqlEncodingError(dhandle statement, const void* owner, const QString& message) {
+    auto& store = sqlEncodingDiagnosticStore();
+    QMutexLocker locker(&store.mutex);
+    store.entries.insert(statement, {statement, owner, message});
+    store.count.store(static_cast<int>(store.entries.size()), std::memory_order_release);
+}
+
+inline void clearSqlEncodingError(dhandle statement, const void* owner) {
+    auto& store = sqlEncodingDiagnosticStore();
+    if (store.count.load(std::memory_order_acquire) == 0) return;
+    QMutexLocker locker(&store.mutex);
+    const auto it = store.entries.find(statement);
+    if (it != store.entries.end() && it->owner == owner) {
+        store.entries.erase(it);
+        store.count.store(static_cast<int>(store.entries.size()), std::memory_order_release);
+    }
 }
 
 inline QString takeSqlEncodingError(dhandle statement) {
-    auto& diagnostic = sqlEncodingDiagnostic();
-    if (diagnostic.statement != statement) return {};
-    const QString message = diagnostic.message;
-    diagnostic = {};
+    auto& store = sqlEncodingDiagnosticStore();
+    if (store.count.load(std::memory_order_acquire) == 0) return {};
+    QMutexLocker locker(&store.mutex);
+    const auto it = store.entries.find(statement);
+    if (it == store.entries.end()) return {};
+    const QString message = it->message;
+    store.entries.erase(it);
+    store.count.store(static_cast<int>(store.entries.size()), std::memory_order_release);
     return message;
 }
 
@@ -44,8 +75,9 @@ public:
           wide_(encoding_ == QStringLiteral("UTF-16")) {}
 
     ~DpiSqlText() {
-        auto& diagnostic = sqlEncodingDiagnostic();
-        if (diagnostic.owner == this) diagnostic = {};
+        if (diagnosticStatement_ != nullptr) {
+            clearSqlEncodingError(diagnosticStatement_, this);
+        }
     }
     DpiSqlText(const DpiSqlText&) = delete;
     DpiSqlText& operator=(const DpiSqlText&) = delete;
@@ -78,10 +110,10 @@ public:
 
 private:
     DPIRETURN configure(dhstmt statement) {
-        auto& diagnostic = sqlEncodingDiagnostic();
         if (!encoded_.error.isEmpty()) {
             operationName_ = "sql_text_encoding";
-            diagnostic = {statement, this, encoded_.error};
+            diagnosticStatement_ = statement;
+            recordSqlEncodingError(statement, this, encoded_.error);
             return DSQL_ERROR;
         }
         // Do not set attributes again while an asynchronous statement is running.
@@ -105,6 +137,7 @@ private:
     reid::text::EncodedSqlText encoded_;
     bool wide_;
     dhstmt configuredStatement_ = nullptr;
+    dhandle diagnosticStatement_ = nullptr;
     const char* operationName_ = "sql_text_encoding";
 };
 

@@ -26,10 +26,10 @@ inline Choice ask(QWidget* parent, const QString& title, const QString& message,
     prompt.setProperty("closePrompt", true);
     prompt.setTextFormat(Qt::PlainText);
     prompt.setInformativeText(message);
-    auto* save = prompt.addButton(kind == Kind::Program ? QStringLiteral("编译并关闭")
-        : QStringLiteral("保存并关闭"), QMessageBox::AcceptRole);
-    auto* discard = prompt.addButton(QStringLiteral("放弃修改"), QMessageBox::DestructiveRole);
-    auto* cancel = prompt.addButton(QStringLiteral("取消关闭"), QMessageBox::RejectRole);
+    auto* save = prompt.addButton(kind == Kind::Program ? QStringLiteral("编译")
+        : QStringLiteral("保存"), QMessageBox::AcceptRole);
+    auto* discard = prompt.addButton(QStringLiteral("丢弃"), QMessageBox::DestructiveRole);
+    auto* cancel = prompt.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
     save->setObjectName(QStringLiteral("saveUnsavedChanges"));
     discard->setObjectName(QStringLiteral("discardUnsavedChanges"));
     cancel->setObjectName(QStringLiteral("cancelUnsavedChanges"));

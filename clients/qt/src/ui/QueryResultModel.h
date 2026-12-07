@@ -48,6 +48,7 @@ public:
         QVector<QStringList> rows;
         QVector<QVector<bool>> nullCells;
         bool matchColumnsByName = false;
+        QVector<int> importLines;
     };
 
     struct PasteResult {
@@ -112,7 +113,7 @@ public:
     [[nodiscard]] bool hasNewRows() const;
     [[nodiscard]] bool isNewRow(int row) const;
     [[nodiscard]] bool isDeletedRow(int row) const;
-    int addRow();
+    int addRow(int importFileLine = 0);
     void deleteRows(QList<int> rows);
     [[nodiscard]] PasteResult paste(int startRow, int startColumn, const QString& text);
     [[nodiscard]] PasteResult paste(
@@ -159,7 +160,7 @@ private:
     QVector<QVector<bool>> nullCells_;
     QVector<QVector<bool>> originalNullCells_;
     QHash<int, QSet<int>> dirtyColumns_;
-    QSet<int> newRows_;
+    QHash<int, int> newRows_;  // Model row -> physical import line (0 for manual entry).
     QSet<int> deletedRows_;
     ResultEditContext editContext_;
     ResultSetIdentity resultSetIdentity_;

@@ -1,5 +1,10 @@
+#include <QElapsedTimer>
+#include <QScopeGuard>
+#include <QDebug>
 #include <algorithm>
+#include <mutex>
 #include <utility>
+#include <variant>
 #include "CommandButton.h"
 #include "SearchField.h"
 #include "InterfaceIcons.h"
@@ -32,6 +37,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMultiHash>
 #include <QPainter>
 #include <QPalette>
 #include <QPlainTextEdit>
@@ -48,9 +54,8 @@
 #include <QSplitter>
 #include <QTableWidget>
 #include <QTabWidget>
-#include <QTextBlock>
-#include <QTextCursor>
-#include <QTextDocument>
+#include <QMutexLocker>
+#include <QThreadPool>
 #include <QToolBar>
 #include <QTimer>
 #include <QToolButton>
@@ -60,6 +65,33 @@
 #include <functional>
 
 namespace {
+
+constexpr int kLargeProgramBlockThreshold = 2000;
+
+bool isLargeProgramEditor(const SqlEditor* editor) {
+    return editor != nullptr && editor->blockCount() >= kLargeProgramBlockThreshold;
+}
+
+bool sameMember(const CodeSymbol& a, const CodeSymbol& b) {
+    return a.symbolId == b.symbolId && a.name == b.name && a.memberKind == b.memberKind
+        && a.sourceUnit == b.sourceUnit && a.role == b.role && a.visibility == b.visibility
+        && a.kind == b.kind && a.sourceOrder == b.sourceOrder && a.line == b.line
+        && a.column == b.column && a.signature == b.signature
+        && a.displaySignature == b.displaySignature && a.detail == b.detail;
+}
+
+bool symbolsEquivalent(const QVector<CodeSymbol>& left, const QVector<CodeSymbol>& right) {
+    if (left.size() != right.size()) return false;
+    if (left.constData() == right.constData()) return true;
+    for (int i = 0; i < left.size(); ++i) {
+        const CodeSymbol& a = left.at(i);
+        const CodeSymbol& b = right.at(i);
+        if (!sameMember(a, b) || !symbolsEquivalent(a.children, b.children)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 void setStatusColor(QLabel* label, const QString& status) {
     if (label == nullptr) return;
@@ -85,7 +117,6 @@ QString draftPath(const ObjectKey& key) {
         + QLatin1Char('\n') + key.name).toUtf8();
     const QString directory = AppPaths::dataRoot()
         + QStringLiteral("/source-drafts");
-    QDir().mkpath(directory);
     return directory + QLatin1Char('/')
         + QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex())
         + QStringLiteral(".sql");
@@ -106,6 +137,16 @@ QString editorStateKey(const ObjectKey& key) {
     return QStringLiteral("program-editor/")
         + QString::fromLatin1(QCryptographicHash::hash(
             identity, QCryptographicHash::Sha256).toHex());
+}
+
+QString breakpointGroup(const QString& connection) {
+    return QStringLiteral("debug/package-breakpoints/") + QString::fromLatin1(
+        QCryptographicHash::hash(connection.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+QString breakpointKey(const ObjectKey& key) {
+    return breakpointGroup(key.connectionId) + QLatin1Char('/')
+        + editorStateKey(key).section(QLatin1Char('/'), -1);
 }
 
 QString boundedDifference(const QString& databaseSource, const QString& localSource) {
@@ -178,6 +219,7 @@ constexpr int kMemberSortOrderRole = Qt::UserRole + 1;
 class ProgramMemberItem final : public QTreeWidgetItem {
 public:
     using QTreeWidgetItem::QTreeWidgetItem;
+    CodeSymbol sourceSymbol;
 
     bool operator<(const QTreeWidgetItem& other) const override {
         const int column = treeWidget() == nullptr ? 0 : treeWidget()->sortColumn();
@@ -492,10 +534,12 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
     splitter->setObjectName(QStringLiteral("programWorkspaceSplitter"));
     splitter->setHandleWidth(3);
     splitter->setChildrenCollapsible(false);
+    splitter->setOpaqueResize(false);
     auto* sourceArea = new QSplitter(Qt::Horizontal, splitter);
     sourceArea->setObjectName(QStringLiteral("programSourceSplitter"));
     sourceArea->setHandleWidth(3);
     sourceArea->setChildrenCollapsible(true);
+    sourceArea->setOpaqueResize(false);
     auto* outlinePane = new QWidget(sourceArea);
     memberPane_ = outlinePane;
     outlinePane->setObjectName(QStringLiteral("programMemberPane"));
@@ -595,7 +639,7 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
     sourceTabs_ = new QTabWidget(sourceArea);
     sourceTabs_->setObjectName(QStringLiteral("programSourceTabs"));
     sourceTabs_->setDocumentMode(true);
-    specification_ = new SqlEditor(sourceTabs_);
+    specification_ = new SqlEditor(sourceTabs_, true);
     specification_->setObjectName(QStringLiteral("programSpecificationEditor"));
     specification_->setFont(Theme::editorFont());
     specification_->setLineWrapMode(QPlainTextEdit::NoWrap);
@@ -605,13 +649,76 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
     sourceTabs_->addTab(specification_, key_.type == DatabaseObjectType::Package
         ? QStringLiteral("规范") : QStringLiteral("源码"));
     if (key_.type == DatabaseObjectType::Package) {
-        body_ = new SqlEditor(sourceTabs_);
+        body_ = new SqlEditor(sourceTabs_, true);
         body_->setObjectName(QStringLiteral("programBodyEditor"));
+        body_->setProperty("doubleClickBreakpointGutter", true);
         body_->setFont(Theme::editorFont());
         body_->setLineWrapMode(QPlainTextEdit::NoWrap);
         body_->setObjectNavigationEnabled(true);
         body_->setAccessibleName(QStringLiteral("包体源码编辑器"));
-        body_->setToolTip(QStringLiteral("F12 转到当前源码定义；Ctrl/Command+单击优先定位定义，未找到时穿透打开对象"));
+        const auto saveBreakpoint = [this](int line, bool remove, bool enabled) {
+            if (line < 1 || line > body_->blockCount()) return;
+            const QString storage = breakpointKey(key_);
+            QVariantMap rows = QSettings().value(storage).toMap();
+            const QString id = QString::number(line);
+            if (remove) {
+                rows.remove(id);
+            } else {
+                if (!loadedSourceEditors_.contains(body_) || !bodyExists_
+                        || body_->property("sourceDisplayFormatted").toBool()
+                        || body_->isTextModified()) {
+                    setActivityState(QStringLiteral("请先加载或编译包体，再设置源码断点。"));
+                    return;
+                }
+                QVariantMap row;
+                row.insert(QStringLiteral("enabled"), enabled);
+                row.insert(QStringLiteral("schema"), key_.schema);
+                row.insert(QStringLiteral("package"), key_.name);
+                row.insert(QStringLiteral("textHash"), sourceFingerprint(
+                    body_->lineText(line - 1).simplified()));
+                int declaration = -1;
+                for (const auto& member : packageMembers(bodySymbols_)) {
+                    if (member.line >= line || member.line <= declaration) continue;
+                    declaration = member.line;
+                    row.insert(QStringLiteral("method"), member.name);
+                    row.insert(QStringLiteral("relative"), line - declaration);
+                }
+                rows.insert(id, row);
+            }
+            if (rows.isEmpty()) QSettings().remove(storage);
+            else QSettings().setValue(storage, rows);
+            if (remove || !enabled) bodyBreakpointLines_.remove(line);
+            else bodyBreakpointLines_.insert(line);
+            body_->setBreakpointLines(bodyBreakpointLines_);
+            setActivityState(remove ? QStringLiteral("已删除第 %1 行断点").arg(line)
+                : enabled ? QStringLiteral("已添加第 %1 行断点").arg(line)
+                          : QStringLiteral("已停用第 %1 行断点").arg(line));
+        };
+        connect(body_, &SqlEditor::lineNumberClicked, this, [this, saveBreakpoint](int line) {
+            saveBreakpoint(line, bodyBreakpointLines_.contains(line), true);
+        });
+        connect(body_, &SqlEditor::contextMenuAboutToShow, this,
+            [this, saveBreakpoint](QMenu* menu, int position) {
+                const int line = body_->lineColumnAt(position).first + 1;
+                const auto rows = QSettings().value(breakpointKey(key_)).toMap();
+                menu->addSeparator();
+                if (rows.contains(QString::number(line))) {
+                    auto* enabled = menu->addAction(QStringLiteral("启用断点"));
+                    enabled->setCheckable(true);
+                    enabled->setChecked(rows.value(QString::number(line)).toMap().value(QStringLiteral("enabled")).toBool());
+                    connect(enabled, &QAction::triggered, this, [saveBreakpoint, line](bool checked) {
+                        saveBreakpoint(line, false, checked);
+                    });
+                    menu->addAction(QStringLiteral("删除断点"), this,
+                        [saveBreakpoint, line] { saveBreakpoint(line, true, false); });
+                } else {
+                    menu->addAction(QStringLiteral("添加断点"), this,
+                        [saveBreakpoint, line] { saveBreakpoint(line, false, true); });
+                }
+            });
+        body_->setToolTip(QStringLiteral(
+            "双击行号添加或删除断点，右键可管理断点。\n"
+            "F12 转到当前源码定义；Ctrl/Command+单击优先定位定义，未找到时穿透打开对象"));
         sourceTabs_->addTab(body_, QStringLiteral("包体"));
     }
     const auto bindObjectDrill = [this](SqlEditor* editor) {
@@ -812,6 +919,8 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
     const auto updateOutputToggle = [splitter, outputToggle]() {
         const QList<int> sizes = splitter->sizes();
         const bool compact = sizes.size() > 1 && sizes.at(1) <= 48;
+        const QVariant previous = outputToggle->property("toolbarState");
+        if (previous.isValid() && previous.toBool() == compact) return;
         outputToggle->setIcon(outputToggle->style()->standardIcon(compact
             ? QStyle::SP_TitleBarUnshadeButton : QStyle::SP_TitleBarShadeButton));
         outputToggle->setText(compact
@@ -843,16 +952,25 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
         emit titleChanged();
         updateState();
     };
-    connect(specification_->document(), &QTextDocument::modificationChanged, this, changed);
+    connect(specification_, &SqlEditor::textModificationChanged, this, changed);
     if (body_ != nullptr) {
-        connect(body_->document(), &QTextDocument::modificationChanged, this, changed);
+        connect(body_, &SqlEditor::textModificationChanged, this, changed);
     }
     connect(sourceTabs_, &QTabWidget::currentChanged, this, [this](int index) {
-        QSettings().setValue(editorStateKey(key_) + QStringLiteral("/tab"), index);
+        pendingCursorState_.insert(editorStateKey(key_) + QStringLiteral("/tab"), index);
+        if (cursorSaveTimer_) cursorSaveTimer_->start();
         if (body_ != nullptr && memberSourceFilter_ != nullptr) {
             const int sourceIndex = sourceTabs_->widget(index) == body_ ? 2 : 1;
             if (memberSourceFilter_->currentIndex() != sourceIndex) {
+                const QSignalBlocker blocker(memberSourceFilter_);
                 memberSourceFilter_->setCurrentIndex(sourceIndex);
+                if (!tabMemberRefreshPending_) {
+                    tabMemberRefreshPending_ = true;
+                    // Let the source tab paint before rebuilding a large member list.
+                    QTimer::singleShot(30, this, [this] {
+                        if (tabMemberRefreshPending_) switchMemberRows();
+                    });
+                }
             }
         }
         updateState();
@@ -860,14 +978,6 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
     if (body_ != nullptr) {
         memberSourceFilter_->setCurrentIndex(sourceTabs_->currentWidget() == body_ ? 2 : 1);
     }
-    connect(sourceArea, &QSplitter::splitterMoved, this, [this, sourceArea]() {
-        QSettings().setValue(editorStateKey(key_) + QStringLiteral("/sourceSplitter"),
-            sourceArea->saveState());
-    });
-    connect(splitter, &QSplitter::splitterMoved, this, [this, splitter]() {
-        QSettings().setValue(editorStateKey(key_) + QStringLiteral("/verticalSplitter"),
-            splitter->saveState());
-    });
     connect(splitter, &QSplitter::splitterMoved, this,
         [updateOutputToggle](int, int) { updateOutputToggle(); });
     connect(compile_, &QPushButton::clicked, this, [this]() {
@@ -885,9 +995,14 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
     connect(refresh, &QPushButton::clicked, this, &ProgramDocumentWidget::refreshCurrent);
     connect(applyMerge_, &QPushButton::clicked, this, [this]() {
         if (pendingMergedSource_.isEmpty() || !accepts(pendingDiffKey_)) return;
+        if (documentVersionFor(pendingDiffKey_) != pendingDiffVersion_) {
+            setActivityState(QStringLiteral("本地源码已继续修改，请刷新差异后再合并"));
+            applyMerge_->setEnabled(false);
+            return;
+        }
         SqlEditor* editor = editorFor(pendingDiffKey_);
         editor->setPlainText(pendingMergedSource_);
-        editor->document()->setModified(true);
+        editor->setTextModified(true);
         if (body_ != nullptr) sourceTabs_->setCurrentWidget(editor);
         setActivityState(QStringLiteral("已应用三方合并结果，请检查冲突标记后再编译"));
         applyMerge_->setEnabled(false);
@@ -949,10 +1064,19 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
     cursorSaveTimer_->setObjectName(QStringLiteral("programCursorSaveTimer"));
     cursorSaveTimer_->setSingleShot(true);
     cursorSaveTimer_->setInterval(500);
-    connect(cursorSaveTimer_, &QTimer::timeout, this, &ProgramDocumentWidget::flushCursorState);
+    connect(cursorSaveTimer_, &QTimer::timeout, this, [this]() { flushCursorState(false); });
+    const QString settingsRoot = editorStateKey(key_);
+    const auto rememberSplitter = [this, &settingsRoot](QSplitter* pane, const QString& suffix) {
+        connect(pane, &QSplitter::splitterMoved, this, [this, pane, path = settingsRoot + suffix]() {
+            pendingCursorState_.insert(path, pane->saveState());
+            cursorSaveTimer_->start();
+        });
+    };
+    rememberSplitter(sourceArea, QStringLiteral("/sourceSplitter"));
+    rememberSplitter(splitter, QStringLiteral("/verticalSplitter"));
     draftTimer_->setSingleShot(true);
     draftTimer_->setInterval(500);
-    connect(draftTimer_, &QTimer::timeout, this, &ProgramDocumentWidget::saveCurrentDraft);
+    connect(draftTimer_, &QTimer::timeout, this, [this]() { saveCurrentDraft(); });
     symbolTimer_ = new QTimer(this);
     symbolTimer_->setSingleShot(true);
     symbolTimer_->setInterval(250);
@@ -960,17 +1084,30 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
         this, &ProgramDocumentWidget::requestPendingSymbols);
     connect(LanguageServerClient::instance(), &LanguageServerClient::documentSymbolsReady,
         this, [this](SqlEditor* editor, const QVector<CodeSymbol>& symbols, qint64) {
+            bool unchanged = false;
             if (editor == specification_) {
+                unchanged = specificationSymbolError_.isEmpty()
+                    && symbolsEquivalent(specificationSymbols_, symbols);
                 specificationSymbols_ = symbols;
                 specificationSymbolError_.clear();
             } else if (body_ != nullptr && editor == body_) {
+                unchanged = bodySymbolError_.isEmpty()
+                    && symbolsEquivalent(bodySymbols_, symbols);
                 bodySymbols_ = symbols;
                 bodySymbolError_.clear();
             } else {
                 return;
             }
             symbolRequestsInFlight_.remove(editor);
-            queueMemberUpdate(editor);
+            if (!unchanged) {
+                queueMemberUpdate(editor);
+            } else if (symbolRequestsInFlight_.isEmpty() && memberCount_ != nullptr) {
+                int memberCount = 0;
+                for (int i = 0; i < outline_->topLevelItemCount(); ++i) {
+                    if (!outline_->topLevelItem(i)->isDisabled()) ++memberCount;
+                }
+                memberCount_->setText(QStringLiteral("%1 项").arg(memberCount));
+            }
         });
     connect(LanguageServerClient::instance(), &LanguageServerClient::documentSymbolsFailed,
         this, [this](SqlEditor* editor, const QString& error, qint64) {
@@ -1018,17 +1155,21 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
         [this](const QPoint& point) {
             QTreeWidgetItem* item = outline_->itemAt(point);
             if (item == nullptr) return;
-            outline_->setCurrentItem(item);
-            if (!isDebuggableMember(item->data(0, Qt::UserRole + 5).toString(),
+            const bool canTest = isDebuggableMember(item->data(0, Qt::UserRole + 5).toString(),
                     item->data(0, Qt::UserRole + 7).toString(),
-                    item->data(0, Qt::UserRole + 8).toString())) {
-                return;
+                    item->data(0, Qt::UserRole + 8).toString());
+            QString name = item->data(0, Qt::UserRole + 6).toString();
+            const QString signature = item->data(0, Qt::UserRole + 4).toString();
+            outline_->setCurrentItem(item);
+            if (!canTest) return;
+            // The outline preserves SQL spelling; the Test target uses the dictionary name.
+            if (name.size() >= 2 && name.startsWith(QLatin1Char('"')) && name.endsWith(QLatin1Char('"'))) {
+                name = name.mid(1, name.size() - 2);
+                name.replace(QStringLiteral("\"\""), QStringLiteral("\""));
             }
             QMenu menu(outline_);
-            menu.addAction(QStringLiteral("进入调试…"), this, [this, item]() {
-                emit routineTestRequested(key_,
-                    item->data(0, Qt::UserRole + 6).toString(),
-                    item->data(0, Qt::UserRole + 4).toString());
+            menu.addAction(QStringLiteral("Test"), this, [this, name, signature]() {
+                emit routineTestRequested(key_, name, signature);
             });
             menu.exec(outline_->viewport()->mapToGlobal(point));
         });
@@ -1053,18 +1194,21 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
             const int column = item->data(0, Qt::UserRole + 1).toInt();
             sourceTabs_->setCurrentIndex(tabIndex);
             SqlEditor* editor = tabIndex == 1 && body_ != nullptr ? body_ : specification_;
-            const QTextBlock block = editor->document()->findBlockByNumber(line);
-            if (!block.isValid()) return;
-            QTextCursor cursor(block);
-            cursor.movePosition(QTextCursor::Right, QTextCursor::MoveAnchor, column);
-            editor->setTextCursor(cursor);
+            if (line < 0 || line >= editor->blockCount()) return;
+            const int position = editor->clampedLineOffset(line, column);
+            if (editor->usesNativeEditor()) {
+                editor->revealCursorNearTop(position);
+                editor->setFocus();
+                return;
+            }
+            editor->selectTextRange(position, position);
             editor->setFocus();
             editor->revealCursorNearTop();
-            const int position = cursor.position();
-            const int revision = editor->document()->revision();
+            // QPlainTextEdit may finish its wrapped layout after switching tabs.
+            const int revision = editor->textRevision();
             QTimer::singleShot(0, editor, [editor, position, revision]() {
-                if (editor->isVisible() && editor->textCursor().position() == position
-                        && editor->document()->revision() == revision) editor->revealCursorNearTop();
+                if (editor->isVisible() && editor->cursorOffset() == position
+                        && editor->textRevision() == revision) editor->revealCursorNearTop();
             });
         });
     connect(specification_, &QPlainTextEdit::textChanged, this, [this]() {
@@ -1073,55 +1217,94 @@ ProgramDocumentWidget::ProgramDocumentWidget(ObjectKey key, QWidget* parent)
             invalidateCompileDiagnostics(key_);
         }
         if (!applyingSource_ && !specification_->property("formattingSourceDisplay").toBool()) {
-            draftTimer_->start();
+            draftTimer_->start(isLargeProgramEditor(specification_) ? 1500 : 500);
         }
         pendingSymbolEditors_.insert(specification_);
         if (memberCount_ != nullptr) memberCount_->setText(QStringLiteral("正在解析成员…"));
-        symbolTimer_->start();
+        symbolTimer_->start(isLargeProgramEditor(specification_) ? 700 : 250);
     });
-    const auto saveCursor = [this](SqlEditor* editor, const ObjectKey& key) {
+    const auto saveCursor = [this](SqlEditor* editor, const QString& base) {
         if (applyingSource_) return;
-        const QTextCursor cursor = editor->textCursor();
-        const QString base = editorStateKey(key);
-        pendingCursorState_.insert(base + QStringLiteral("/line"), cursor.blockNumber());
-        pendingCursorState_.insert(base + QStringLiteral("/column"), cursor.positionInBlock());
+        pendingEditorCursors_.insert(base, editor->cursorLineColumn());
         cursorSaveTimer_->start();
     };
     connect(specification_, &QPlainTextEdit::cursorPositionChanged, this,
-        [this, saveCursor]() { saveCursor(specification_, key_); });
+        [this, saveCursor, settingsRoot]() { saveCursor(specification_, settingsRoot); });
     if (body_ != nullptr) {
         connect(body_, &QPlainTextEdit::textChanged, this, [this]() {
+            if (!bodyBreakpointLines_.isEmpty()) {
+                bodyBreakpointLines_.clear();
+                body_->setBreakpointLines({});
+            }
             if (!applyingSource_) {
                 ++bodyVersion_;
                 ObjectKey bodyKey = key_;
                 bodyKey.type = DatabaseObjectType::PackageBody;
                 invalidateCompileDiagnostics(bodyKey);
             }
-            draftTimer_->start();
+            draftTimer_->start(isLargeProgramEditor(body_) ? 1500 : 500);
             pendingSymbolEditors_.insert(body_);
             if (memberCount_ != nullptr) memberCount_->setText(QStringLiteral("正在解析成员…"));
-            symbolTimer_->start();
+            symbolTimer_->start(isLargeProgramEditor(body_) ? 700 : 250);
         });
         ObjectKey bodyKey = key_;
         bodyKey.type = DatabaseObjectType::PackageBody;
         connect(body_, &QPlainTextEdit::cursorPositionChanged, this,
-            [this, saveCursor, bodyKey]() { saveCursor(body_, bodyKey); });
+            [this, saveCursor, base = editorStateKey(bodyKey)]() { saveCursor(body_, base); });
     }
 }
 
 ProgramDocumentWidget::~ProgramDocumentWidget() {
-    flushCursorState();
+    clearCachedMemberRows();
+    flushCursorState(true);
+    if (draftTimer_ && draftTimer_->isActive()) {
+        draftTimer_->stop();
+        saveCurrentDraft(true);
+    }
+    // Wait for any in-flight background draft commit to finish before exit.
+    QMutexLocker locker(&draftWriteState_->mutex);
 }
 
-void ProgramDocumentWidget::flushCursorState() {
-    if (cursorSaveTimer_) cursorSaveTimer_->stop();
-    if (pendingCursorState_.isEmpty()) return;
-    QSettings settings;
-    for (auto it = pendingCursorState_.cbegin(); it != pendingCursorState_.cend(); ++it) {
-        if (!settings.contains(it.key()) || settings.value(it.key()) != it.value())
-            settings.setValue(it.key(), it.value());
+void ProgramDocumentWidget::flushCursorState(bool force) {
+    if (!force && QApplication::mouseButtons().testFlag(Qt::LeftButton)) {
+        if (cursorSaveTimer_) cursorSaveTimer_->start();
+        return;
     }
-    pendingCursorState_.clear();
+    if (cursorSaveTimer_) cursorSaveTimer_->stop();
+    auto values = std::exchange(pendingCursorState_, {});
+    for (auto it = pendingEditorCursors_.cbegin(); it != pendingEditorCursors_.cend(); ++it) {
+        values.insert(it.key() + QStringLiteral("/line"), it.value().first);
+        values.insert(it.key() + QStringLiteral("/column"), it.value().second);
+    }
+    pendingEditorCursors_.clear();
+    const auto state = cursorWriteState_;
+    QMutexLocker locker(&state->mutex);
+    for (auto it = values.cbegin(); it != values.cend(); ++it)
+        state->pendingValues.insert(it.key(), it.value());
+    if (!state->writing && !state->pendingValues.isEmpty()) {
+        state->writing = true;
+        QThreadPool::globalInstance()->start([state] {
+            for (;;) {
+                QVariantMap batch;
+                {
+                    QMutexLocker locker(&state->mutex);
+                    if (state->pendingValues.isEmpty()) {
+                        state->writing = false;
+                        state->finished.wakeAll();
+                        return;
+                    }
+                    batch.swap(state->pendingValues);
+                }
+                QSettings settings;
+                for (auto it = batch.cbegin(); it != batch.cend(); ++it) {
+                    if (settings.value(it.key()) != it.value())
+                        settings.setValue(it.key(), it.value());
+                }
+                settings.sync();
+            }
+        });
+    }
+    while (force && state->writing) state->finished.wait(&state->mutex);
 }
 
 void ProgramDocumentWidget::requestPendingSymbols() {
@@ -1129,6 +1312,13 @@ void ProgramDocumentWidget::requestPendingSymbols() {
     pendingSymbolEditors_.clear();
     for (SqlEditor* editor : editors) {
         if (editor == nullptr) continue;
+        if (editor->usesNativeEditor() && editor->isTextModified()
+                && editor->hasEditorFocus() && isLargeProgramEditor(editor)) {
+            // Keep the outline available while typing. Large symbol results
+            // are requested once focus leaves the source editor.
+            pendingSymbolEditors_.insert(editor);
+            continue;
+        }
         if (LanguageServerClient::instance()->requestDocumentSymbols(editor)) {
             symbolRequestsInFlight_.insert(editor);
             if (editor == specification_) specificationSymbolError_.clear();
@@ -1145,11 +1335,16 @@ void ProgramDocumentWidget::requestPendingSymbols() {
             bodySymbolError_ = QStringLiteral("语言服务暂不可用");
         }
     }
-    if (!symbolRequestsInFlight_.isEmpty() && memberCount_)
+    if (!pendingSymbolEditors_.isEmpty()) {
+        symbolTimer_->start(300);
+        if (memberCount_) memberCount_->setText(QStringLiteral("成员待更新"));
+    } else if (!symbolRequestsInFlight_.isEmpty() && memberCount_) {
         memberCount_->setText(QStringLiteral("正在解析成员…"));
+    }
 }
 
 void ProgramDocumentWidget::rebuildMembers() {
+    tabMemberRefreshPending_ = false;
     refreshMemberRows(true, true);
 }
 
@@ -1166,25 +1361,65 @@ void ProgramDocumentWidget::queueMemberUpdate(SqlEditor* editor) {
     });
 }
 
-void ProgramDocumentWidget::refreshMemberRows(bool specChanged, bool bodyChanged) {
+void ProgramDocumentWidget::clearCachedMemberRows() {
+    for (const auto& rows : std::as_const(cachedMemberRows_)) qDeleteAll(rows);
+    cachedMemberRows_.clear();
+}
+
+void ProgramDocumentWidget::switchMemberRows() {
+    tabMemberRefreshPending_ = false;
+    const int source = memberSourceFilter_->currentIndex();
+    if (source == displayedMemberSource_) return;
+    const QSignalBlocker blocker(outline_);
+    if (displayedMemberSource_ >= 0)
+        cachedMemberRows_.insert(displayedMemberSource_, outline_->invisibleRootItem()->takeChildren());
+    if (!cachedMemberRows_.contains(source)) {
+        refreshMemberRows(true, true, true);
+        return;
+    }
+    outline_->setSortingEnabled(false);
+    outline_->addTopLevelItems(cachedMemberRows_.take(source));
+    displayedMemberSource_ = source;
+    outline_->setSortingEnabled(true);
+    updateMemberSummary();
+}
+
+void ProgramDocumentWidget::refreshMemberRows(bool specChanged, bool bodyChanged, bool preserveTabCache) {
+    static const bool trace = qEnvironmentVariableIntValue("GZYD_PERF_TRACE") == 1;
+    QElapsedTimer timing;
+    if (trace) timing.start();
+    const auto report = qScopeGuard([&] {
+        if (trace && timing.elapsed() >= 10)
+            qInfo() << "program member rows" << timing.elapsed() << "ms";
+    });
+    if (!preserveTabCache) clearCachedMemberRows();
     const int selectedSource = memberSourceFilter_ == nullptr
         ? 0 : memberSourceFilter_->currentIndex();
+    if (displayedMemberSource_ != selectedSource) specChanged = bodyChanged = true;
+    displayedMemberSource_ = selectedSource;
     const QString probe = memberFilter_ == nullptr
         ? QString() : memberFilter_->text().trimmed();
     const int sortColumn = memberSort_ == nullptr
         ? 5 : memberSort_->currentData().toInt();
     const auto sortOrder = memberSort_ == nullptr ? Qt::AscendingOrder
         : static_cast<Qt::SortOrder>(memberSort_->currentData(kMemberSortOrderRole).toInt());
+    const bool updatesEnabled = outline_->updatesEnabled();
+    outline_->setUpdatesEnabled(false);
+    const auto restoreUpdates = qScopeGuard([&] { outline_->setUpdatesEnabled(updatesEnabled); });
     outline_->setSortingEnabled(false);
-    if (specChanged && bodyChanged) outline_->clear();
-    else {
-        for (int i = outline_->topLevelItemCount() - 1; i >= 0; --i) {
-            const bool isBody = outline_->topLevelItem(i)->data(0, Qt::UserRole + 2).toInt() == 1;
-            if (isBody ? bodyChanged : specChanged) delete outline_->takeTopLevelItem(i);
-        }
+    QList<QTreeWidgetItem*> newRows;
+    QSet<QTreeWidgetItem*> obsolete;
+    QMultiHash<QString, ProgramMemberItem*> reusable[2];
+    for (int i = 0; i < outline_->topLevelItemCount(); ++i) {
+        auto* row = static_cast<ProgramMemberItem*>(outline_->topLevelItem(i));
+        const bool isBody = row->data(0, Qt::UserRole + 2).toInt() == 1;
+        if (isBody ? !bodyChanged : !specChanged) continue;
+        obsolete.insert(row);
+        if (!row->sourceSymbol.symbolId.isEmpty())
+            reusable[isBody].insert(row->sourceSymbol.symbolId, row);
     }
 
-    const auto appendUnit = [this, selectedSource, &probe](
+    const auto appendUnit = [selectedSource, &probe, &newRows, &obsolete, &reusable](
                                 const QVector<CodeSymbol>& sourceSymbols,
                                 const QString& fallbackSource, int tabIndex) {
         const int sourceFilter = fallbackSource == QStringLiteral("SPECIFICATION") ? 1
@@ -1228,7 +1463,16 @@ void ProgramDocumentWidget::refreshMemberRows(bool specChanged, bool bodyChanged
                 continue;
             }
 
-            auto* item = new ProgramMemberItem(outline_);
+            auto* item = reusable[tabIndex].take(symbol.symbolId);
+            if (item == nullptr) {
+                item = new ProgramMemberItem();
+                newRows.append(item);
+            } else {
+                obsolete.remove(item);
+                if (sameMember(item->sourceSymbol, symbol)) continue;
+            }
+            item->sourceSymbol = symbol;
+            item->sourceSymbol.children.clear();
             item->setText(0, symbol.name);
             item->setText(1, typeText);
             item->setText(2, sourceText);
@@ -1280,14 +1524,12 @@ void ProgramDocumentWidget::refreshMemberRows(bool specChanged, bool bodyChanged
         appendUnit(bodySymbols_, QStringLiteral("BODY"), 1);
     }
 
-    int memberCount = 0;
-    for (int i = 0; i < outline_->topLevelItemCount(); ++i)
-        if (!outline_->topLevelItem(i)->isDisabled()) ++memberCount;
-    const auto appendError = [this, selectedSource](
+    const auto appendError = [this, selectedSource, &newRows](
                                  const QString& message, const QString& sourceUnit) {
         const int sourceFilter = sourceUnit == QStringLiteral("SPECIFICATION") ? 1 : 2;
         if (message.isEmpty() || (selectedSource != 0 && selectedSource != sourceFilter)) return;
-        auto* item = new ProgramMemberItem(outline_);
+        auto* item = new ProgramMemberItem();
+        newRows.append(item);
         item->setData(0, Qt::UserRole + 2, sourceUnit == QStringLiteral("BODY") ? 1 : 0);
         item->setText(0, message);
         item->setToolTip(0, message);
@@ -1301,8 +1543,21 @@ void ProgramDocumentWidget::refreshMemberRows(bool specChanged, bool bodyChanged
     if (specChanged) appendError(specificationSymbolError_, QStringLiteral("SPECIFICATION"));
     if (bodyChanged) appendError(bodySymbolError_, QStringLiteral("BODY"));
 
+    if (obsolete.size() == outline_->topLevelItemCount()) {
+        outline_->clear();
+    } else {
+        for (auto* row : std::as_const(obsolete)) delete row;
+    }
+    outline_->addTopLevelItems(newRows);
     outline_->setSortingEnabled(true);
     outline_->sortItems(sortColumn, sortOrder);
+    updateMemberSummary();
+}
+
+void ProgramDocumentWidget::updateMemberSummary() {
+    int memberCount = 0;
+    for (int i = 0; i < outline_->topLevelItemCount(); ++i)
+        if (!outline_->topLevelItem(i)->isDisabled()) ++memberCount;
     if (memberPane_ != nullptr) {
         // An external function stays compact while parsing.  The pane reappears
         // only if the language service actually returns members.
@@ -1320,9 +1575,9 @@ void ProgramDocumentWidget::refreshMemberRows(bool specChanged, bool bodyChanged
 void ProgramDocumentWidget::formatCurrent() {
     SqlEditor* editor = editorFor(currentKey());
     if (editor == nullptr) return;
-    const QTextCursor cursor = editor->textCursor();
-    const int start = cursor.hasSelection() ? cursor.selectionStart() : 0;
-    const int end = cursor.hasSelection() ? cursor.selectionEnd() : editor->toPlainText().size();
+    const auto [first, last] = editor->selectionRange();
+    const int start = first != last ? first : 0;
+    const int end = first != last ? last : editor->textLength();
     if (LanguageServerClient::instance()->requestFormatting(editor, start, end)) {
         setActivityState(QStringLiteral("正在格式化…"));
     } else {
@@ -1391,14 +1646,14 @@ void ProgramDocumentWidget::requestCompile() {
 }
 
 void ProgramDocumentWidget::requestCompileModified() {
-    if (busy_ || (specification_->document()->isModified() && specification_->isReadOnly())
-            || (body_ && body_->document()->isModified() && body_->isReadOnly())) return;
-    if (body_ && specification_->document()->isModified() && body_->document()->isModified()) {
+    if (busy_ || (specification_->isTextModified() && specification_->isReadOnly())
+            || (body_ && body_->isTextModified() && body_->isReadOnly())) return;
+    if (body_ && specification_->isTextModified() && body_->isTextModified()) {
         requestCompileAll();
         return;
     }
     ObjectKey target = key_;
-    if (body_ && body_->document()->isModified()) target.type = DatabaseObjectType::PackageBody;
+    if (body_ && body_->isTextModified()) target.type = DatabaseObjectType::PackageBody;
     requestCompileUnit(target);
 }
 
@@ -1477,6 +1732,75 @@ bool ProgramDocumentWidget::accepts(const ObjectKey& candidate) const {
             && candidate.type == DatabaseObjectType::PackageBody);
 }
 
+QList<ProgramDocumentWidget::SavedBreakpoint> ProgramDocumentWidget::savedBreakpoints(
+        const QString& connectionId, const QList<ObjectKey>& openPackages) {
+    QSettings settings;
+    settings.beginGroup(breakpointGroup(connectionId));
+    QHash<QString, ObjectKey> known;
+    for (const auto& package : openPackages)
+        known.insert(editorStateKey(package).section(QLatin1Char('/'), -1), package);
+    QList<SavedBreakpoint> result;
+    for (const auto& id : settings.childKeys()) {
+        const auto rows = settings.value(id).toMap();
+        for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
+            const int line = it.key().toInt();
+            if (line <= 0) continue;
+            const auto row = it.value().toMap();
+            ObjectKey key = known.value(id);
+            if (key.name.isEmpty())
+                key = {connectionId, row.value(QStringLiteral("schema")).toString(),
+                       DatabaseObjectType::Package, row.value(QStringLiteral("package")).toString()};
+            result.append({key, line, row.value(QStringLiteral("enabled")).toBool()});
+        }
+    }
+    return result;
+}
+
+int ProgramDocumentWidget::cachedBreakpointLine(const ObjectKey& body, const QString& method,
+        int reportedLine, const QString& statement, bool& anyEnabled) {
+    QSettings settings;
+    settings.beginGroup(breakpointGroup(body.connectionId));
+    const QString target = editorStateKey(body).section(QLatin1Char('/'), -1);
+    int hit = 0;
+    anyEnabled = false;
+    for (const QString& package : settings.childKeys()) {
+        const QVariantMap rows = settings.value(package).toMap();
+        for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
+            const auto row = it.value().toMap();
+            if (!row.value(QStringLiteral("enabled")).toBool()) continue;
+            anyEnabled = true;
+            if (package != target || reportedLine <= 0 || statement.isEmpty()) continue;
+            const int line = it.key().toInt();
+            const bool relative = row.value(QStringLiteral("method")).toString().compare(method, Qt::CaseInsensitive) == 0
+                && row.value(QStringLiteral("relative")).toInt() == reportedLine;
+            if (line != reportedLine && !relative) continue;
+            if (row.value(QStringLiteral("textHash")).toString() != sourceFingerprint(statement.simplified())) continue;
+            if (hit && hit != line) return -1;
+            hit = line;
+        }
+    }
+    return hit;
+}
+
+int ProgramDocumentWidget::bodyDebugLine(const QString& method, int reportedLine,
+        const QString& statement) const {
+    if (!body_ || reportedLine <= 0) return 0;
+    const auto lineAt = [this](int line) { return body_->lineText(line - 1); };
+    if (statement.isEmpty()) return 0;
+    const QString expected = statement.simplified();
+    int mapped = reportedLine <= body_->blockCount() && lineAt(reportedLine).simplified() == expected ? reportedLine : 0;
+    // A method-relative location needs both a declaration and matching source.
+    for (const CodeSymbol& member : packageMembers(bodySymbols_)) {
+        if (member.name.compare(method, Qt::CaseInsensitive) != 0) continue;
+        const qint64 line = static_cast<qint64>(member.line) + reportedLine;
+        if (line <= 0 || line > body_->blockCount()) continue;
+        if (lineAt(static_cast<int>(line)).simplified() != expected) continue;
+        if (mapped != 0 && mapped != line) return 0;
+        mapped = static_cast<int>(line);
+    }
+    return mapped;
+}
+
 ObjectKey ProgramDocumentWidget::currentKey() const {
     ObjectKey value = key_;
     if (body_ != nullptr && sourceTabs_->currentWidget() == body_) {
@@ -1492,8 +1816,7 @@ QString ProgramDocumentWidget::currentSource() const {
 
 void ProgramDocumentWidget::requestObjectAtCursor() {
     SqlEditor* editor = editorFor(currentKey());
-    const QStringList parts = SqlEditor::objectReferenceAt(
-        editor->toPlainText(), editor->textCursor().position());
+    const QStringList parts = editor->objectReferenceAtPosition(-1, true, true);
     if (parts.isEmpty()) {
         setActivityState(QStringLiteral("光标处没有可穿透的对象引用"));
         return;
@@ -1502,8 +1825,8 @@ void ProgramDocumentWidget::requestObjectAtCursor() {
 }
 
 bool ProgramDocumentWidget::isModified() const {
-    return specification_->document()->isModified()
-        || (body_ != nullptr && body_->document()->isModified());
+    return specification_->isTextModified()
+        || (body_ != nullptr && body_->isTextModified());
 }
 
 bool ProgramDocumentWidget::isBusy() const {
@@ -1530,6 +1853,10 @@ QString ProgramDocumentWidget::displayName() const {
         objectTypeLabel(key_.type), isModified() ? QStringLiteral(" *") : QString());
 }
 
+QString ProgramDocumentWidget::tabTitle() const {
+    return busy_ ? activityState_ + QStringLiteral(" · ") + displayName() : displayName();
+}
+
 bool ProgramDocumentWidget::isDebuggableMember(
     const QString& sourceUnit, const QString& role, const QString& memberKind) {
     return sourceUnit == QStringLiteral("SPECIFICATION")
@@ -1548,6 +1875,7 @@ void ProgramDocumentWidget::setLoading(const ObjectKey& value) {
     LanguageServerClient::instance()->cancelFormatting(editor);
     editor->setReadOnly(true);
     editor->setPlaceholderText(QStringLiteral("正在读取数据库源码…"));
+    if (editor != sourceTabs_->currentWidget()) return;
     updateState();
     setActivityState(QStringLiteral("正在加载 %1…").arg(sourceTypeName(value.type)));
     errors_->setRowCount(0);
@@ -1557,24 +1885,35 @@ void ProgramDocumentWidget::setLoading(const ObjectKey& value) {
 }
 
 void ProgramDocumentWidget::applySource(const ProgramSource& source) {
-    // Commit the previous position before restore/load reads or replaces it.
-    flushCursorState();
     SqlEditor* editor = editorFor(source.key);
+    const bool refreshed = refreshingSourceEditors_.remove(editor);
+    if (refreshed && busy_ && loadedSourceEditors_.contains(editor)) return;
+    if (refreshed && editor->isTextModified()) {
+        const QString fingerprint = source.fingerprint.isEmpty()
+            ? sourceFingerprint(source.text) : source.fingerprint;
+        if (source.exists && !source.readOnly && fingerprint != serverFingerprintFor(source.key)) {
+            showDifference(source.key, source.text, serverSourceFor(source.key), editor->toPlainText());
+            setActivityState(QStringLiteral("数据库源码已变化，已保留本地编辑，请查看差异"));
+        } else {
+            setActivityState(source.exists && !source.readOnly
+                ? QStringLiteral("数据库源码无变化，已保留本地编辑")
+                : QStringLiteral("数据库源码不可用，已保留本地编辑"));
+        }
+        return;
+    }
+    // Commit the previous position before restore/load reads or replaces it.
+    flushCursorState(true);
     // Read the location before setPlainText resets the cursor and emits signals.
     const bool wasLoaded = loadedSourceEditors_.contains(editor);
     QSettings settings;
     const QString stateKey = editorStateKey(source.key);
-    const QTextCursor previousCursor = editor->textCursor();
-    QTextCursor previousAnchor = previousCursor;
-    previousAnchor.setPosition(previousCursor.anchor());
-    const int line = wasLoaded ? previousCursor.blockNumber()
-        : settings.value(stateKey + QStringLiteral("/line"), 0).toInt();
-    const int column = wasLoaded ? previousCursor.positionInBlock()
-        : settings.value(stateKey + QStringLiteral("/column"), 0).toInt();
-    const int anchorLine = wasLoaded ? previousAnchor.blockNumber() : line;
-    const int anchorColumn = wasLoaded ? previousAnchor.positionInBlock() : column;
-    const int verticalScroll = editor->verticalScrollBar()->value();
-    const int horizontalScroll = editor->horizontalScrollBar()->value();
+    const auto [previousLine, previousColumn] = editor->lineColumnAt(editor->cursorOffset());
+    const auto [previousAnchorLine, previousAnchorColumn] = editor->lineColumnAt(editor->selectionAnchor());
+    const int line = wasLoaded ? previousLine : settings.value(stateKey + QStringLiteral("/line"), 0).toInt();
+    const int column = wasLoaded ? previousColumn : settings.value(stateKey + QStringLiteral("/column"), 0).toInt();
+    const int anchorLine = wasLoaded ? previousAnchorLine : line;
+    const int anchorColumn = wasLoaded ? previousAnchorColumn : column;
+    const QPoint scroll = editor->scrollPosition();
     const QString databaseFingerprint = source.fingerprint.isEmpty()
         ? sourceFingerprint(source.text) : source.fingerprint;
     setServerSnapshot(source.key, source.text, databaseFingerprint);
@@ -1585,7 +1924,7 @@ void ProgramDocumentWidget::applySource(const ProgramSource& source) {
     }
 
     QFile draft(draftPath(source.key));
-    const bool restored = draft.open(QIODevice::ReadOnly);
+    const bool restored = (!refreshed || !wasLoaded) && draft.open(QIODevice::ReadOnly);
     const QString localSource = restored ? QString::fromUtf8(draft.readAll()) : source.text;
     QString draftBaseFingerprint;
     QString draftBaseSource;
@@ -1613,27 +1952,30 @@ void ProgramDocumentWidget::applySource(const ProgramSource& source) {
     } else {
         ++specificationVersion_;
     }
-    editor->document()->setModified(restored && !sourceConflict);
+    editor->setTextModified(restored && !sourceConflict);
+    if (editor == body_ && source.exists && !editor->isTextModified()) {
+        const QVariantMap rows = settings.value(breakpointKey(key_)).toMap();
+        for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
+            const int line = it.key().toInt();
+            const auto row = it.value().toMap();
+            if (line > 0 && line <= body_->blockCount() && row.value(QStringLiteral("enabled")).toBool()
+                    && row.value(QStringLiteral("textHash")).toString() == sourceFingerprint(body_->lineText(line - 1).simplified()))
+                bodyBreakpointLines_.insert(line);
+        }
+        body_->setBreakpointLines(bodyBreakpointLines_);
+    }
     editor->setReadOnly(source.readOnly);
     editor->setPlaceholderText({});
     busy_ = false;
-    const auto position = [editor](int row, int col) {
-        const QTextBlock block = editor->document()->findBlockByNumber(
-            qBound(0, row, editor->document()->blockCount() - 1));
-        return block.position() + qBound(0, col, block.text().size());
-    };
-    QTextCursor cursor(editor->document());
-    cursor.setPosition(position(anchorLine, anchorColumn));
-    cursor.setPosition(position(line, column), QTextCursor::KeepAnchor);
-    editor->setTextCursor(cursor);
-    if (wasLoaded) {
-        editor->verticalScrollBar()->setValue(verticalScroll);
-        editor->horizontalScrollBar()->setValue(horizontalScroll);
-    }
+    editor->selectTextRange(editor->clampedLineOffset(anchorLine, anchorColumn),
+        editor->clampedLineOffset(line, column));
+    if (wasLoaded) editor->restoreScrollPosition(scroll);
     applyingSource_ = false;
     loadedSourceEditors_.insert(editor);
-    settings.setValue(stateKey + QStringLiteral("/line"), cursor.blockNumber());
-    settings.setValue(stateKey + QStringLiteral("/column"), cursor.positionInBlock());
+    editor->prepareHiddenSource();
+    const auto [restoredLine, restoredColumn] = editor->lineColumnAt(editor->cursorOffset());
+    settings.setValue(stateKey + QStringLiteral("/line"), restoredLine);
+    settings.setValue(stateKey + QStringLiteral("/column"), restoredColumn);
     updateState();
     if (sourceConflict) {
         showDifference(source.key, source.text, draftBaseSource, localSource);
@@ -1659,7 +2001,7 @@ void ProgramDocumentWidget::applySource(const ProgramSource& source) {
         pendingNavigationKey_ = {};
         pendingNavigationLine_ = 0;
         pendingNavigationColumn_ = 0;
-        navigateToLocation(target, line, column);
+        navigateToLocation(target, line, column, pendingNavigationSelectLine_);
     } else if (source.key.type == DatabaseObjectType::View && source.exists && !restored) {
         if (!LanguageServerClient::instance()->requestFormatting(
                 editor, 0, editor->toPlainText().size(), true)) {
@@ -1740,7 +2082,7 @@ bool ProgramDocumentWidget::applyCompileResult(const ProgramCompileResult& resul
         setServerSnapshot(result.key, result.currentServerSource, result.currentServerFingerprint);
         if (result.key.type == DatabaseObjectType::PackageBody) bodyExists_ = true;
         else specificationExists_ = true;
-        if (!result.succeeded) editorFor(result.key)->document()->setModified(true);
+        if (!result.succeeded) editorFor(result.key)->setTextModified(true);
         draftTimer_->start();
     }
     if (result.succeeded) {
@@ -1754,7 +2096,7 @@ bool ProgramDocumentWidget::applyCompileResult(const ProgramCompileResult& resul
             result.documentVersion == documentVersionFor(result.key)
             && result.submittedSourceFingerprint == sourceFingerprint(editor->toPlainText());
         if (unchangedSinceSubmit) {
-            editor->document()->setModified(false);
+            editor->setTextModified(false);
             if (result.currentServerFingerprint.isEmpty()) {
                 setServerSnapshot(result.key, editor->toPlainText(),
                     result.submittedSourceFingerprint);
@@ -1770,13 +2112,13 @@ bool ProgramDocumentWidget::applyCompileResult(const ProgramCompileResult& resul
             const bool baseSourceRemoved =
                 !QFile::exists(baseSourceDraft) || QFile::remove(baseSourceDraft);
             if (!sourceRemoved || !fingerprintRemoved || !baseSourceRemoved) {
-                editor->document()->setModified(true);
+                editor->setTextModified(true);
                 shouldReload = false;
                 draftCleanupFailed = true;
             }
         }
         if (!unchangedSinceSubmit) {
-            editor->document()->setModified(true);
+            editor->setTextModified(true);
             setActivityState(QStringLiteral("编译已完成；提交后仍有未编译修改"));
         }
     }
@@ -2057,6 +2399,7 @@ void ProgramDocumentWidget::showDifference(
         ? editorFor(key)->toPlainText() : localSource;
     const QString effectiveBase = baseSource.isEmpty() ? serverSourceFor(key) : baseSource;
     pendingDiffKey_ = key;
+    pendingDiffVersion_ = documentVersionFor(key);
     pendingMergedSource_.clear();
     applyMerge_->setEnabled(false);
     applyMerge_->setVisible(false);
@@ -2077,8 +2420,10 @@ QString ProgramDocumentWidget::sourceFingerprint(const QString& source) {
 void ProgramDocumentWidget::setError(const ObjectKey& key, const QString& message) {
     if (!accepts(key)) return;
     busy_ = false;
-    editorFor(key)->setReadOnly(true);
-    editorFor(key)->setPlaceholderText({});
+    auto* editor = editorFor(key);
+    if (!refreshingSourceEditors_.remove(editor) || !loadedSourceEditors_.contains(editor))
+        editor->setReadOnly(true);
+    editor->setPlaceholderText({});
     errors_->setRowCount(1);
     errors_->setItem(0, 0, new QTableWidgetItem(QStringLiteral("%1.%2（%3）").arg(
         key.schema, key.name, sourceTypeName(key.type))));
@@ -2103,24 +2448,22 @@ void ProgramDocumentWidget::navigateToError(int row) {
         setActivityState(QStringLiteral("源码已修改，请重新编译后定位错误"));
         return;
     }
-    QTextBlock block = editor->document()->findBlockByNumber(line - 1);
     if (body_ != nullptr) sourceTabs_->setCurrentWidget(editor);
     if (!item->isSelected()) errors_->selectRow(row);
-    if (!block.isValid()) {
+    if (line <= 0 || line > editor->blockCount()) {
         const QString detail = QStringLiteral(
             "无法定位到%1第 %2 行：规范共 %3 行，包体共 %4 行，源码可能已发生变化")
             .arg(sourceTypeName(target.type), QString::number(line),
-                QString::number(specification_->document()->blockCount()),
-                QString::number(body_ == nullptr ? 0 : body_->document()->blockCount()));
+                QString::number(specification_->blockCount()),
+                QString::number(body_ == nullptr ? 0 : body_->blockCount()));
         setActivityState(QStringLiteral("定位失败 · %1 第 %2 行")
             .arg(sourceTypeName(target.type), QString::number(line)));
         state_->setToolTip(detail);
         return;
     }
     const int column = item->data(Qt::UserRole + 2).toInt();
-    const int offset = block.position()
-        + qBound(0, qMax(0, column - 1), block.text().size());
-    const int diagnosticLength = column > 0 ? 1 : qMax(1, block.length() - 1);
+    const int offset = editor->clampedLineOffset(line - 1, column - 1);
+    const int diagnosticLength = column > 0 ? 1 : qMax(1, editor->lineText(line - 1).size());
     editor->showDiagnostic(
         offset, diagnosticLength, item->data(Qt::UserRole + 3).toString());
     editor->setFocus();
@@ -2133,8 +2476,23 @@ void ProgramDocumentWidget::navigateToError(int row) {
     state_->setToolTip(located);
 }
 
+QToolBar* ProgramDocumentWidget::createSourceDebugToolbar(QObject* session) {
+    if (sourceDebugSession_ == session) return nullptr;
+    sourceDebugSession_ = session;
+    if (sourceDebugToolbar_) {
+        sourceDebugToolbar_->hide();
+        sourceDebugToolbar_->deleteLater();
+    }
+    sourceDebugToolbar_ = new QToolBar(QStringLiteral("源码调试"), this);
+    sourceDebugToolbar_->setObjectName(QStringLiteral("programSourceDebugToolbar"));
+    sourceDebugToolbar_->setProperty("secondaryToolBar", true);
+    sourceDebugToolbar_->setMovable(false);
+    static_cast<QVBoxLayout*>(layout())->insertWidget(1, sourceDebugToolbar_);
+    return sourceDebugToolbar_;
+}
+
 void ProgramDocumentWidget::navigateToLocation(
-    const ObjectKey& target, int line, int column) {
+    const ObjectKey& target, int line, int column, bool selectLine) {
     if (!accepts(target)) return;
     SqlEditor* editor = editorFor(target);
     if (body_ != nullptr) sourceTabs_->setCurrentWidget(editor);
@@ -2147,25 +2505,23 @@ void ProgramDocumentWidget::navigateToLocation(
     }
     LanguageServerClient::instance()->cancelFormatting(editor);
     if (editor->property("sourceDisplayFormatted").toBool()
-            && !editor->document()->isModified()) {
+            && !editor->isTextModified()) {
         applyingSource_ = true;
         editor->setPlainText(serverSourceFor(target));
         editor->setProperty("sourceDisplayFormatted", false);
         applyingSource_ = false;
     }
-    if (editor->toPlainText().isEmpty()) {
+    if (editor->textLength() == 0) {
         pendingNavigationKey_ = target;
         pendingNavigationLine_ = line;
         pendingNavigationColumn_ = column;
+        pendingNavigationSelectLine_ = selectLine;
         return;
     }
-    const QTextBlock block = editor->document()->findBlockByNumber(line - 1);
-    if (block.isValid()) {
-        QTextCursor cursor(block);
-        cursor.movePosition(QTextCursor::Right, QTextCursor::MoveAnchor,
-            qBound(0, qMax(0, column - 1), block.text().size()));
-        editor->setTextCursor(cursor);
-        editor->centerCursor();
+    if (line <= editor->blockCount()) {
+        const int offset = editor->clampedLineOffset(line - 1, selectLine ? 0 : column - 1);
+        const int end = selectLine ? editor->clampedLineOffset(line - 1, editor->lineText(line - 1).size()) : offset;
+        editor->selectTextRange(offset, end, true);
     }
     editor->setFocus();
 }
@@ -2175,12 +2531,12 @@ void ProgramDocumentWidget::updateState() {
     SqlEditor* editor = editorFor(target);
     const auto canCompile = [this](SqlEditor* unit) {
         if (busy_ || !unit || unit->isReadOnly()) return false;
-        const int revision = unit->document()->revision();
+        const int revision = unit->textRevision();
         auto cached = nonBlankSource_.constFind(unit);
         if (cached != nonBlankSource_.cend() && cached->first == revision) return cached->second;
         bool nonBlank = false;
-        for (auto block = unit->document()->begin(); block.isValid(); block = block.next()) {
-            const QString text = block.text();
+        for (int row = 0, rows = unit->blockCount(); row < rows; ++row) {
+            const QString text = unit->lineText(row);
             if (std::any_of(text.cbegin(), text.cend(), [](QChar ch) { return !ch.isSpace(); })) {
                 nonBlank = true;
                 break;
@@ -2199,14 +2555,42 @@ void ProgramDocumentWidget::updateState() {
     } else if (editor->isReadOnly()) {
         setActivityState(QStringLiteral("只读"));
     } else {
-        setActivityState(editor->document()->isModified() ? QStringLiteral("已修改")
+        setActivityState(editor->isTextModified() ? QStringLiteral("已修改")
                                                          : QStringLiteral("已加载"));
     }
 }
 
-void ProgramDocumentWidget::saveCurrentDraft() {
-    const auto save = [this](SqlEditor* editor, const ObjectKey& key) {
-        if (editor == nullptr || !editor->document()->isModified()) return;
+void ProgramDocumentWidget::saveCurrentDraft(bool closing) {
+    static const bool trace = qEnvironmentVariableIntValue("GZYD_PERF_TRACE") == 1;
+    QElapsedTimer timing;
+    if (trace) timing.start();
+    const auto report = qScopeGuard([&] {
+        if (trace && timing.elapsed() >= 10)
+            qInfo() << "program draft snapshot" << timing.elapsed() << "ms";
+    });
+    using DraftText = std::variant<QString, QByteArray>;
+    struct DraftWriteItem {
+        QString path;
+        DraftText text;
+        quint64 ticket = 0;
+    };
+    struct EditorWriteBatch {
+        QPointer<SqlEditor> editor;
+        quint64 version = 0;
+        bool updatedBaseline = false;
+        QVector<DraftWriteItem> items;
+    };
+    QVector<EditorWriteBatch> batches;
+    std::unique_lock<QMutex> lock(draftWriteState_->mutex, std::defer_lock);
+    if (closing) {
+        lock.lock();
+    } else if (!lock.try_lock()) {
+        // An older draft is still writing. Snapshot the newest revision on retry.
+        draftTimer_->start();
+        return;
+    }
+    const auto collect = [this, &batches](SqlEditor* editor, const ObjectKey& key) {
+        if (editor == nullptr || !editor->isTextModified()) return;
         const QString path = draftPath(key);
         const QString fingerprint = serverFingerprintFor(key);
         const QString basePath = draftBaseSourcePath(key);
@@ -2217,36 +2601,85 @@ void ProgramDocumentWidget::saveCurrentDraft() {
         const auto version = documentVersionFor(key);
         if (!baseChanged && savedDraftVersions_.contains(editor)
                 && savedDraftVersions_.value(editor) == version && QFileInfo::exists(path)) return;
-        const auto write = [](const QString& name, const QByteArray& bytes) {
-            QSaveFile file(name);
-            return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
-        };
+        EditorWriteBatch batch;
+        batch.editor = editor;
+        batch.version = version;
+        batch.updatedBaseline = baseChanged;
         if (baseChanged) {
-            if (!write(basePath, serverSourceFor(key).toUtf8()) || !write(stampPath, fingerprint.toUtf8())) return;
+            const quint64 baseTicket = ++draftWriteState_->nextTicket;
+            draftWriteState_->latestTickets.insert(basePath, baseTicket);
+            batch.items.append({basePath, serverSourceFor(key), baseTicket});
+            const quint64 stampTicket = ++draftWriteState_->nextTicket;
+            draftWriteState_->latestTickets.insert(stampPath, stampTicket);
+            batch.items.append({stampPath, fingerprint, stampTicket});
             draftBaselines_.insert(editor, fingerprint);
         }
-        if (write(path, editor->toPlainText().toUtf8())) savedDraftVersions_.insert(editor, version);
+        const quint64 draftTicket = ++draftWriteState_->nextTicket;
+        draftWriteState_->latestTickets.insert(path, draftTicket);
+        DraftText text = editor->usesNativeEditor() ? DraftText{editor->textUtf8()}
+                                                   : DraftText{editor->toPlainText()};
+        batch.items.append({path, std::move(text), draftTicket});
+        savedDraftVersions_.insert(editor, version);
+        batches.append(std::move(batch));
     };
-    save(specification_, key_);
+    collect(specification_, key_);
     if (body_ != nullptr) {
         ObjectKey bodyKey = key_;
         bodyKey.type = DatabaseObjectType::PackageBody;
-        save(body_, bodyKey);
+        collect(body_, bodyKey);
     }
+    if (batches.isEmpty()) return;
+    const auto state = draftWriteState_;
+    QPointer<ProgramDocumentWidget> self(this);
+    lock.unlock();
+    auto write = [batches = std::move(batches), state, self]() {
+        QMutexLocker locker(&state->mutex);
+        const bool directoryReady = QDir().mkpath(
+            QFileInfo(batches.constFirst().items.constFirst().path).absolutePath());
+        for (const auto& batch : batches) {
+            bool failed = false;
+            for (const auto& item : batch.items) {
+                if (state->latestTickets.value(item.path) != item.ticket) continue;
+                const auto* utf8 = std::get_if<QByteArray>(&item.text);
+                const QByteArray bytes = utf8 ? *utf8 : std::get<QString>(item.text).toUtf8();
+                QSaveFile file(item.path);
+                if (!directoryReady || !file.open(QIODevice::WriteOnly)
+                        || file.write(bytes) != bytes.size()
+                        || !file.commit()) {
+                    failed = true;
+                    break;
+                }
+            }
+            if (failed && self) {
+                const QPointer<SqlEditor> editor = batch.editor;
+                const quint64 failedVersion = batch.version;
+                const bool resetBaseline = batch.updatedBaseline;
+                QMetaObject::invokeMethod(self, [self, editor, failedVersion, resetBaseline]() {
+                    if (!self || !editor) return;
+                    if (self->savedDraftVersions_.value(editor) == failedVersion) {
+                        self->savedDraftVersions_.remove(editor);
+                    }
+                    if (resetBaseline) self->draftBaselines_.remove(editor);
+                }, Qt::QueuedConnection);
+            }
+        }
+    };
+    if (closing) write();
+    else QThreadPool::globalInstance()->start(std::move(write));
 }
 
 void ProgramDocumentWidget::refreshCurrent() {
-    SqlEditor* editor = editorFor(currentKey());
-    if (editor->document()->isModified()
-        && MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("刷新数据库源码"),
-            QStringLiteral("当前源码有未编译修改。刷新将丢弃本地草稿，是否继续？"),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("丢弃草稿并刷新"), QStringLiteral("保留本地草稿")) != QMessageBox::Yes) return;
-    QFile::remove(draftPath(currentKey()));
-    QFile::remove(draftFingerprintPath(currentKey()));
-    QFile::remove(draftBaseSourcePath(currentKey()));
+    if (busy_) return;
     const ObjectKey key = currentKey();
-    setLoading(key);
+    SqlEditor* editor = editorFor(key);
+    if (refreshingSourceEditors_.contains(editor)) return;
+    refreshingSourceEditors_.insert(editor);
+    if (loadedSourceEditors_.contains(editor)) {
+        LanguageServerClient::instance()->cancelFormatting(editor);
+        setActivityState(QStringLiteral("正在后台读取 %1…").arg(sourceTypeName(key.type)));
+    } else {
+        setLoading(key);
+    }
     emit reloadRequested(key);
 }
 

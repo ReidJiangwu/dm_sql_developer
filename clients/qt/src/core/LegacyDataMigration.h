@@ -22,7 +22,6 @@ struct Request {
     bool includeSystemSettings = true;
     bool includeCredentials = true;
     bool overwriteExisting = false;
-    bool includeHistoricalFiles = false;
     ProgressCallback progress;
     std::function<bool()> cancelled;
 };

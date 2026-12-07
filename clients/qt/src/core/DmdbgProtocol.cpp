@@ -18,9 +18,56 @@ QString validatedName(const QString& value, const char* message) {
     return trimmed;
 }
 
-bool containsAny(const QByteArray& lower, std::initializer_list<QByteArray> values) {
-    return std::any_of(values.begin(), values.end(),
-        [&lower](const QByteArray& value) { return lower.contains(value); });
+QString withoutReplyPrompt(QString reply) {
+    reply = reply.trimmed();
+    if (reply.endsWith(QStringLiteral("DBG>"))) reply.chop(4);
+    return reply.trimmed();
+}
+
+QString replyTail(const QString& response) {
+    const auto reply = withoutReplyPrompt(response);
+    const auto lineStart = std::max(reply.lastIndexOf(QLatin1Char('\r')),
+                                    reply.lastIndexOf(QLatin1Char('\n'))) + 1;
+    return reply.mid(lineStart).trimmed();
+}
+
+DmdbgFrameInfo parsePauseLine(const QString& line) {
+    static const QRegularExpression location(QStringLiteral(
+        R"(^(?:Breakpoint[ \t]+[1-9]\d*[ \t]*,?[ \t]*)?(?:([@A-Za-z_][A-Za-z0-9_$#.@]*)[ \t]+)?line[ \t]*:[ \t]*([1-9]\d*)[ \t]*(?:@\{(.*)\})?\z)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto match = location.match(line);
+    DmdbgFrameInfo result;
+    result.line = match.captured(2).toInt();
+    if (result.line <= 0) return result;
+    const QString qualified = match.captured(1);
+    const auto dot = qualified.indexOf(QLatin1Char('.'));
+    result.schema = dot > 0 ? qualified.left(dot) : QString();
+    result.method = dot > 0 ? qualified.mid(dot + 1) : qualified;
+    result.sourceText = match.captured(3).trimmed();
+    return result;
+}
+
+DmdbgRuntimeState executionTailState(const QString& tail) {
+    if (parsePauseLine(tail).line > 0) return DmdbgRuntimeState::Debugging;
+    static const QRegularExpression finished(QStringLiteral(
+        R"(^(?:\d+[ \t]+rows?[ \t]+affected|execut(?:ion|e)[ \t]+finished|执行结束|执行完成)[.!。]?\z)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return finished.match(tail).hasMatch() ? DmdbgRuntimeState::Finished : DmdbgRuntimeState::Unknown;
+}
+
+bool isExecutionStateRejection(const QString& tail) {
+    static const QRegularExpression databaseError(QStringLiteral(R"(^\[-\d+\](?:[ \t]*[：:].*|[ \t]+.*)?\z)"));
+    return tail.compare(QStringLiteral("The program is already running."), Qt::CaseInsensitive) == 0
+        || tail.compare(QStringLiteral("The program is not running."), Qt::CaseInsensitive) == 0
+        || tail.compare(QStringLiteral("Please input the debug statement."), Qt::CaseInsensitive) == 0
+        || databaseError.match(tail).hasMatch();
+}
+
+const QRegularExpression& stackFramePattern() {
+    static const QRegularExpression frame(QStringLiteral(
+        R"(^#(\d+)[ \t]+([^\s(]+)(\([^\r\n]*\))?[ \t]+line[ \t]*:[ \t]*(\d+)(?:[ \t]*@\{(.*)\})?\z)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return frame;
 }
 
 bool declaresCommand(const QString& help, const QString& command) {
@@ -42,54 +89,92 @@ bool declaresCommand(const QString& help, const QString& command) {
 
 bool DmdbgProtocol::isPrompt(const QByteArray& output) {
     static const QRegularExpression prompt(
-        QStringLiteral(R"((?:^|\r?\n)[ \t]*DBG>[ \t]*$)"));
+        QStringLiteral(R"((?:^|[\r\n])[ \t]*DBG>[ \t\r\n]*\z)"));
     // Inspect only the tail; a clipped line must not become a new line start.
     const QByteArray tail = output.size() > 256
         ? QByteArrayLiteral("x") + output.right(256) : output;
     return prompt.match(QString::fromUtf8(tail)).hasMatch();
 }
 
+qsizetype DmdbgProtocol::breakpointListHeader(const QByteArray& output, qsizetype from) {
+    if (from < 0 || from >= output.size()) return -1;
+    static const QRegularExpression header(QStringLiteral(
+        R"((?:^|[\r\n])[ \t]*(?:DBG>[ \t]*)?Num[ \t]+Schema[ \t]+Package[ \t]+Method[ \t]+What[ \t]*(?=[\r\n]))"),
+        QRegularExpression::CaseInsensitiveOption);
+    // INFO B headings are ASCII. Latin-1 keeps the match position a byte offset
+    // even when the surrounding transcript was emitted in GBK or UTF-8.
+    const auto match = header.match(QString::fromLatin1(output.constData() + from, output.size() - from));
+    return match.hasMatch() ? from + match.capturedStart() : -1;
+}
+
 bool DmdbgProtocol::isPasswordPrompt(const QByteArray& output) {
     return output.right(256).trimmed().toLower().endsWith("password:");
 }
 
-bool DmdbgProtocol::isRejectedResponse(const QByteArray& output) {
+bool DmdbgProtocol::hasSqlDiagnostic(const QByteArray& output) {
+    static const QRegularExpression diagnostic(QStringLiteral(
+        R"((?:^|[\r\n])[ \t]*(?:DBG>[ \t]*)?(?:\[-\d+\]|[^\r\n]*\.error code\s*=\s*-\d+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    return diagnostic.match(QString::fromLatin1(output)).hasMatch();
+}
+
+bool DmdbgProtocol::hasCommandPrompt(const QString& command, const QByteArray& output) {
+    if (isPrompt(output)) return true;
+    const auto end = output.trimmed();
+    if (!end.endsWith("DBG>")) return false;
+    // A joined prompt is only valid after a known terminal line for this command.
+    const auto lineStart = std::max(end.lastIndexOf('\r'), end.lastIndexOf('\n')) + 1;
+    const auto tail = replyTail(reid::data::decodeDatabaseText(end.sliced(lineStart)));
+    static const QRegularExpression breakpointAck(QStringLiteral(
+        R"(^Breakpoint[ \t]+[1-9]\d*[ \t]+at[ \t]+[@A-Za-z_][A-Za-z0-9_$#.@]*,[ \t]+line[ \t]*:?[ \t]*[1-9]\d*[ \t]*(?:@\{.*\})?\z)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression breakpointRow(QStringLiteral(
+        R"(^[1-9]\d*[ \t]+\S+[ \t]+\S+[ \t]+\S+[ \t]+line[ \t]*:?[ \t]*[1-9]\d*[ \t]*(?:@\{.*\})?\z)"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (command == QStringLiteral("B"))
+        return breakpointAck.match(tail).hasMatch()
+            || tail.compare(QStringLiteral("Breakpoint make on future load method."), Qt::CaseInsensitive) == 0;
+    if (command == QStringLiteral("INFO B")) return breakpointRow.match(tail).hasMatch();
+    if (command == QStringLiteral("BT") || command == QStringLiteral("UP") || command == QStringLiteral("DOWN"))
+        return stackFramePattern().match(tail).hasMatch();
+    if (command == QStringLiteral("RUN") || command == QStringLiteral("CONTINUE")
+            || command == QStringLiteral("NEXT") || command == QStringLiteral("S")
+            || command == QStringLiteral("FINISH"))
+        return executionTailState(tail) != DmdbgRuntimeState::Unknown || isExecutionStateRejection(tail);
+    return false;
+}
+
+bool DmdbgProtocol::requiresDebugStatement(const QByteArray& output) {
+    static const QRegularExpression missing(QStringLiteral(
+        R"((?:^|[\r\n])[ \t]*(?:DBG>[ \t]*)?Please input the debug statement\.[ \t]*(?=[\r\n]|$))"),
+        QRegularExpression::CaseInsensitiveOption);
+    return missing.match(QString::fromLatin1(output)).hasMatch();
+}
+
+bool DmdbgProtocol::isRejectedResponse(const QByteArray& output, bool breakpointCommand) {
+    static const QRegularExpression noBreakpoint(QStringLiteral(
+        R"((?:^|[\r\n])[ \t]*(?:No line \d+ in method\b[^\r\n]*|No breakpoint number \d+\.?)[ \t]*(?=[\r\n]|$))"),
+        QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression rejection(QStringLiteral(
         R"((?:^|\n)[ \t]*(?:(?:(?:error|错误)[ \t]*[:：][ \t]*)?(?:command error|login first|invalid command|unknown command|not logged in|命令错误|请先登录)(?:[ \t]*[:：,.!。！][^\r\n]*|[ \t]+[^\r\n]*|[ \t]*)|(?:error|错误)[ \t]*[:：][^\r\n]*|(?:KILL|QUIT)[ \t]+failed\b[^\r\n]*)\r?(?=\n|$))"),
         QRegularExpression::CaseInsensitiveOption);
-    return rejection.match(reid::data::decodeDatabaseText(output)).hasMatch();
+    const QString response = reid::data::decodeDatabaseText(output);
+    return rejection.match(response).hasMatch()
+        || (breakpointCommand && noBreakpoint.match(response).hasMatch());
+}
+
+bool DmdbgProtocol::hasExecutionRejection(const QByteArray& output) {
+    const auto tail = replyTail(reid::data::decodeDatabaseText(output));
+    return isExecutionStateRejection(tail) || isRejectedResponse(tail.toUtf8());
 }
 
 DmdbgFrameInfo DmdbgProtocol::parsePausedLocation(const QString& response) {
-    static const QRegularExpression location(QStringLiteral(
-        R"((?:^|\n)[ \t]*(?:Breakpoint[ \t]+\d+[ \t]*,?[ \t]*)?(?:([@A-Za-z_][A-Za-z0-9_$#.@]*)[ \t]+)?line[ \t]*:[ \t]*(\d+)[ \t]*(?:@\{([^\r\n]*)\})?[ \t]*\r?(?=\n|$))"),
-        QRegularExpression::CaseInsensitiveOption);
-    DmdbgFrameInfo result;
-    auto matches = location.globalMatch(response);
-    while (matches.hasNext()) {
-        const auto match = matches.next();
-        const int line = match.captured(2).toInt();
-        if (line <= 0) continue;
-        const QString qualified = match.captured(1);
-        const int dot = qualified.indexOf(QLatin1Char('.'));
-        result.schema = dot > 0 ? qualified.left(dot) : QString();
-        result.method = dot > 0 ? qualified.mid(dot + 1) : qualified;
-        result.line = line;
-        result.sourceText = match.captured(3).trimmed();
-    }
-    return result;
+    return parsePauseLine(replyTail(response));
 }
 
 DmdbgRuntimeState DmdbgProtocol::executionState(const QByteArray& output) {
-    const QString text = reid::data::decodeDatabaseText(output);
-    if (parsePausedLocation(text).line > 0) return DmdbgRuntimeState::Debugging;
-    const QByteArray lower = output.toLower();
-    if (containsAny(lower, {"rows affected", "execution finished", "execute finished"})
-            || text.contains(QStringLiteral("执行结束"))
-            || text.contains(QStringLiteral("执行完成"))) {
-        return DmdbgRuntimeState::Finished;
-    }
-    return DmdbgRuntimeState::Unknown;
+    // DM8 follows ordinary program output with its pause or completion line.
+    return executionTailState(replyTail(reid::data::decodeDatabaseText(output)));
 }
 
 DebuggerCapabilities DmdbgProtocol::capabilities(const QByteArray& help) {
@@ -154,6 +239,15 @@ QVector<DmdbgBreakpointInfo> DmdbgProtocol::parseBreakpoints(
     return result;
 }
 
+int DmdbgProtocol::anonymousEntryBreakpoint(const QString& response, int* actualLine) {
+    static const QRegularExpression ack(QStringLiteral(
+        R"((?:^|[\r\n])[ \t]*(?:DBG>[ \t]*)?Breakpoint[ \t]+([1-9]\d*)[ \t]+at[ \t]+@dbg_main,[ \t]+line[ \t]*:?[ \t]*([1-9]\d*)(?=@\{|[ \t\r\n]|$))"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto match = ack.match(response);
+    if (actualLine) *actualLine = match.captured(2).toInt();
+    return match.captured(1).toInt();
+}
+
 bool DmdbgProtocol::isDeferredBreakpoint(const QString& response) {
     // DM8 PLN_INDEPENDENT=1 accepts the breakpoint before loading the method.
     return response.contains(QStringLiteral("Breakpoint make on future load method."),
@@ -162,12 +256,9 @@ bool DmdbgProtocol::isDeferredBreakpoint(const QString& response) {
 
 QVector<DmdbgFrameInfo> DmdbgProtocol::parseStack(const QString& response) {
     QVector<DmdbgFrameInfo> result;
-    const QStringList lines = response.split(QLatin1Char('\n'));
-    static const QRegularExpression frame(QStringLiteral(
-        R"(^#(\d+)\s+([^\s(]+)(\([^\r\n]*\))?\s+line\s*:\s*(\d+)(?:\s*@\{(.*)\})?$)"),
-        QRegularExpression::CaseInsensitiveOption);
+    const QStringList lines = withoutReplyPrompt(response).split(QLatin1Char('\n'));
     for (const QString& raw : lines) {
-        const QRegularExpressionMatch match = frame.match(raw.trimmed());
+        const QRegularExpressionMatch match = stackFramePattern().match(raw.trimmed());
         if (!match.hasMatch()) continue;
         const QString qualified = match.captured(2);
         const int dot = qualified.indexOf(QLatin1Char('.'));

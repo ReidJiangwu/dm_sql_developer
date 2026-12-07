@@ -1,8 +1,10 @@
 #pragma once
+
+#include <QDockWidget>
+#include <QScopedValueRollback>
 #include "../src/ui/InterfaceIcons.h"
 
-// Offline visual audit: instantiate existing pages without attaching a session.
-// Never invoke execution, persistence, installation, or database actions.
+// Exercise native widgets with offline data and isolated settings and files.
 #include "../src/ui/ConnectionDialog.h"
 #include "../src/ui/ConnectionFailureDialog.h"
 #include "../src/ui/KeywordReferenceDialog.h"
@@ -52,6 +54,92 @@
 
 class UiAppearanceCatalogAccess {
 public:
+    template<class Review>
+    static bool withTestDataColumns(MainWindow& main, const ObjectKey& key,
+            const QVector<MetadataColumn>& columns, Review review) {
+        if (main.metadataService_) return false;
+        main.createMetadataService();
+        MetadataService* receipts = main.metadataService_;
+        MetadataService requestSink;
+        QScopedValueRollback<MetadataService*> service(main.metadataService_, &requestSink);
+        ConnectionProfile profile; profile.id = key.connectionId;
+        QScopedValueRollback<ConnectionProfile> binding(main.metadataProfile_, profile);
+        QScopedValueRollback<quint64> generation(main.metadataGeneration_, 1);
+        main.openObjectDetails(key);
+        // Both requests target this test-owned receiver. Deliver the fixture
+        // through the production signal while keeping the transport offline.
+        QCoreApplication::removePostedEvents(&requestSink, QEvent::MetaCall);
+        emit receipts->columnsReady(key, columns, main.metadataGeneration_);
+        auto* details = qobject_cast<ObjectDetailsWidget*>(main.documentTabs_->currentWidget());
+        if (!details || !(details->key() == key)) return false;
+        return review(*details, [&] {
+            QCoreApplication::removePostedEvents(&requestSink, QEvent::MetaCall);
+            if (!(main.pendingTestDataKey_ == key)) return false;
+            emit receipts->columnsReady(key, columns, main.metadataGeneration_);
+            return main.pendingTestDataKey_.name.isEmpty();
+        });
+    }
+    static bool untouchedExecution(const SqlDocumentWidget& document) {
+        return document.nextExecutionId_ == 0 && document.activeExecutionId_ == 0
+            && document.lastExecutedSql_.isEmpty();
+    }
+    template<class Review>
+    static bool withObjectBrowserReceipt(MainWindow& main, Review review) {
+        if (main.metadataService_ || !main.metadataProfile_.id.isEmpty()) return false;
+        MetadataService offlineService;
+        bool passed = false;
+        {
+            ConnectionProfile profile; profile.id = QStringLiteral("offline-object-review"); profile.user = QStringLiteral("APP");
+            QScopedValueRollback<MetadataService*> service(main.metadataService_, &offlineService);
+            QScopedValueRollback<ConnectionProfile> binding(main.metadataProfile_, profile);
+            QScopedValueRollback<quint64> generation(main.metadataGeneration_, 1);
+            main.updateDatabaseObjectActions();
+            const auto before = main.objectSearchRequestId_;
+            passed = review() && before == main.objectSearchRequestId_;
+        }
+        main.updateDatabaseObjectActions();
+        return passed;
+    }
+    static void receiveUserEditorState(UserEditorDocumentWidget& user) {
+        emit user.session_->stateChanged(SessionState::Connected, QStringLiteral("离线用户编辑回执"));
+    }
+    static void receiveCommandState(CommandDocumentWidget& command) {
+        emit command.session_->stateChanged(SessionState::Connected, QStringLiteral("离线脚本预检回执"));
+    }
+    static void loadReviewGrid(SqlDocumentWidget& document, QueryBatch batch) {
+        document.lastExecutedSql_ = document.editor()->toPlainText();
+        emit document.session_->stateChanged(SessionState::Connected, QStringLiteral("离线会话回执样例"));
+        emit document.session_->batchReady(std::move(batch));
+        document.setOutputExpanded(true);
+    }
+    static void receiveTransactionState(SqlDocumentWidget& document, bool pending) {
+        emit document.session_->transactionStateChanged(pending);
+    }
+    static QString snapshotForReview(MainWindow& window) {
+        window.beginWorkspaceSession();
+        window.finishWorkspaceSession();
+        return window.workspaceSnapshotSaved_ ? window.workspaceSessionId_ : QString();
+    }
+    template<class Review>
+    static bool withDbaProfile(MainWindow& window, const ConnectionProfile& profile, Review review) {
+        if (!window.metadataProfile_.id.isEmpty()) return false;
+        window.navigationProfiles_.append(profile);
+        const bool passed = review();
+        window.navigationProfiles_.removeIf([&](const ConnectionProfile& row) { return row.id == profile.id; });
+        return passed;
+    }
+    static bool openHistorySample(MainWindow& main, const OperationLogRecord& record) {
+        auto* panel = main.operationLogPanel_;
+        if (!panel || panel->records_.size() != panel->table_->rowCount()) return false;
+        const int row = panel->table_->rowCount();
+        panel->records_.append(record);
+        panel->appendRecordRow(record);
+        panel->table_->selectRow(row);
+        emit panel->table_->cellDoubleClicked(row, 11);
+        panel->table_->removeRow(row);
+        panel->records_.removeLast();
+        return true;
+    }
     static void showcaseSql(SqlDocumentWidget& document) {
         document.editor_->setPlainText(QStringLiteral(
             "-- 离线示例：以下数据仅用于展示界面\n"
@@ -67,7 +155,8 @@ public:
         if (auto* pane = document.resultPanes_.value(0))
             pane->setStatus(QueryResultPane::Status::Ready, QStringLiteral("离线示例数据"));
         document.resultTabs_->setCurrentIndex(0);
-        document.outputTabs_->setCurrentIndex(0);
+        document.outputTabs_->setTabVisible(1, true);
+        document.outputTabs_->setCurrentIndex(1);
         document.splitSizes_ = {240, 500};
         document.setOutputExpanded(true);
         document.resultSummaryLabel_->setText(QStringLiteral("离线示例 · 8 行 · 未连接数据库"));
@@ -105,6 +194,10 @@ public:
         main.showSystemInfoResult(result);
     }
 };
+
+#include "DbaStateReview.h"
+#include "WorkbenchStateReview.h"
+#include "UiWorkflowStates.h"
 
 inline int runCommunityShowcase(QApplication& application, const QString& directory) {
     if (ProductFeatures::erp || ProductFeatures::internalHub || directory.isEmpty()) return 2;
@@ -425,7 +518,7 @@ inline int runLicensePresentationCheck(QApplication& application) {
     return passed ? 0 : 1;
 }
 
-inline int runUiAppearanceCatalog(QApplication& application, const QString& directory) {
+inline int runUiAppearanceCatalog(QApplication& application, const QString& directory, bool workflowsOnly = false) {
     QTemporaryDir settings;
     if (!settings.isValid() || directory.isEmpty() || !QDir().mkpath(directory)) return 1;
     QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -439,12 +532,20 @@ inline int runUiAppearanceCatalog(QApplication& application, const QString& dire
     ObjectKey view = table; view.type = DatabaseObjectType::View; view.name = QStringLiteral("SAMPLE_VIEW");
     QJsonArray records;
     bool passed = true;
+    const QString scenario = workflowsOnly ? qEnvironmentVariable("REID_UI_WORKFLOW") : QString();
+    if (!scenario.isEmpty() && !QStringList{"workbench", "documents", "dba", "lobby"}.contains(scenario)) {
+        QTextStream(stderr) << "Unknown native workflow group: " << scenario << '\n';
+        return 1;
+    }
+    if (scenario == "lobby") return 1;
     const auto settle = [&]() {
         QEventLoop loop;
         QTimer::singleShot(35, &loop, &QEventLoop::quit);
         loop.exec();
     };
     for (const auto mode : {ThemeMode::Light, ThemeMode::Dark}) {
+        // Each nested workbench reads this audit's isolated preference on startup.
+        QSettings().setValue(QStringLiteral("settings/theme"), static_cast<int>(mode));
         Theme::apply(application, mode);
         const QString theme = mode == ThemeMode::Light ? QStringLiteral("light") : QStringLiteral("dark");
         int serial = 0;
@@ -471,12 +572,69 @@ inline int runUiAppearanceCatalog(QApplication& application, const QString& dire
                     {"name", editor->objectName()}, {"family", QFontInfo(editor->font()).family()},
                     {"readOnly", editor->isReadOnly()}});
             }
+            QJsonArray commands;
+            if (auto* menu = qobject_cast<QMenu*>(&widget)) {
+                for (auto* action : menu->actions()) {
+                    if (!action->isVisible() || action->isSeparator()) continue;
+                    commands.append(QJsonObject{{"title", action->text()}, {"name", action->objectName()},
+                        {"shortcut", action->shortcut().toString(QKeySequence::PortableText)},
+                        {"submenu", action->menu() != nullptr}, {"enabled", action->isEnabled()}});
+                }
+            }
             records.append(QJsonObject{{"theme", theme}, {"page", page}, {"state", state},
                 {"file", file}, {"width", widget.width()}, {"height", widget.height()},
                 {"dpr", widget.devicePixelRatioF()}, {"uiFont", QFontInfo(widget.font()).family()},
                 {"codeFont", QFontInfo(Theme::editorFont()).family()}, {"editorFonts", editorFonts},
-                {"saved", saved}, {"themeMatches", themeMatches}, {"buttons", buttons}});
+                {"saved", saved}, {"themeMatches", themeMatches}, {"buttons", buttons}, {"commands", commands}});
         };
+        const auto reviewWorkflows = [&](MainWindow& main) {
+            const auto check = [&](bool ok, const char* scenario) {
+                if (!ok) QTextStream(stderr) << theme << ' ' << scenario << " failed\n";
+                passed &= ok;
+            };
+            main.resize(1280, 800); main.show(); settle();
+            capture(main, "main", QStringLiteral("默认"));
+            {
+                ConnectionDialog auth(&main, settings.filePath(QStringLiteral("auth-fixture.json")));
+                auth.show();
+                auth.presentCredentialFailure(QStringLiteral("离线回执：用户名或密码不正确。"));
+                settle();
+                auto* input = auth.findChild<QLineEdit*>(QStringLiteral("connectionPassword"));
+                auto* message = auth.findChild<QLabel*>(QStringLiteral("connectionStatus"));
+                check(input && input->text().isEmpty() && auth.focusWidget() == input && message
+                    && message->property("callout") == QStringLiteral("danger"), "credential re-entry");
+                capture(auth, "connection-auth", QStringLiteral("认证失败后回到密码输入，保留失败说明"));
+            }
+            if (scenario.isEmpty() || scenario == "workbench")
+                check(reviewWorkbenchStates(main, capture, settle), "workbench");
+            if (scenario.isEmpty() || scenario == "documents")
+                check(reviewUiWorkflowStates(main, capture, settle), "document workflows");
+            if (scenario.isEmpty() || scenario == "dba")
+                check(reviewDbaStates(main, capture, settle), "DBA");
+            main.resize(800, 600); settle();
+            auto* tabs = main.findChild<QTabWidget*>(QStringLiteral("documentTabs"));
+            check(main.size() == QSize(800, 600) && tabs && tabs->isVisible()
+                && tabs->width() >= 300 && tabs->height() >= 240, "800x600 document area");
+            capture(main, "main", QStringLiteral("紧凑窗口"));
+            QList<QDockWidget*> visibleDocks;
+            for (auto* dock : main.findChildren<QDockWidget*>(QString(), Qt::FindDirectChildrenOnly)) {
+                if (dock->isVisible() && !dock->isFloating()) visibleDocks.append(dock);
+            }
+            const int dockedWidth = tabs ? tabs->width() : 0;
+            for (auto* dock : visibleDocks) dock->toggleViewAction()->trigger();
+            settle();
+            check(tabs && (visibleDocks.isEmpty() || tabs->width() > dockedWidth), "collapse docks");
+            capture(main, "main", QStringLiteral("紧凑窗口收起停靠区"));
+            for (auto* dock : visibleDocks) dock->toggleViewAction()->trigger();
+            main.resize(1280, 800); settle();
+        };
+        if (workflowsOnly) {
+            MainWindow main(nullptr, false, true);
+            main.setThemeMode(mode);
+            reviewWorkflows(main);
+            main.hide();
+            continue;
+        }
         const auto symbols = QDir(QStringLiteral(":/icons")).entryList({QStringLiteral("*.svg")}, QDir::Files);
         QStringList outlines;
         for (const auto& symbol : symbols)
@@ -682,9 +840,16 @@ inline int runUiAppearanceCatalog(QApplication& application, const QString& dire
         audit("delete-confirmation", new ObjectDropConfirmationDialog(profile, {package}));
         SqlEditor editor; editor.setPlainText(QStringLiteral("SELECT 1 FROM DUAL;"));
         auto* find = new FindReplaceDialog; find->showFor(&editor, true); audit("find-replace", find);
-        MainWindow main(nullptr, false, true); main.setThemeMode(mode);
-        main.resize(1280, 800); main.show(); settle();
-        capture(main, "main", QStringLiteral("默认"));
+        {
+            MainWindow workflowWindow(nullptr, false, true);
+            workflowWindow.setThemeMode(mode);
+            reviewWorkflows(workflowWindow);
+        }
+        MainWindow main(nullptr, false, true);
+        main.setThemeMode(mode);
+        main.resize(1280, 800);
+        main.show();
+        settle();
         for (const auto kind : {SystemInfoKind::Version, SystemInfoKind::License, SystemInfoKind::ReservedWords}) {
             SystemInfoResult result; result.kind = kind;
             if (kind == SystemInfoKind::Version) {

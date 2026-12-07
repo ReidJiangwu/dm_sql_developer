@@ -13,6 +13,7 @@
 #include <QWidget>
 
 class DpiSession;
+class MainWindow;
 class QAction;
 class QComboBox;
 class QCheckBox;
@@ -46,6 +47,8 @@ enum class DbaDocumentKind {
 class DbaDocumentWidget final : public QWidget {
     Q_OBJECT
     friend class DbaWorkbenchTestAccess;
+    template<class Capture, class Settle>
+    friend bool reviewDbaStates(MainWindow& main, Capture&& capture, Settle&& settle);
 
 public:
     explicit DbaDocumentWidget(
@@ -66,6 +69,7 @@ public:
     void setLockIncidentContext(QString sql, QString error);
 
 signals:
+    void queryRequested(QString sql);
     void statusChanged(QString connection, QString activity);
     void roleEditRequested(QString roleName);
     void userEditRequested(QString userName);
@@ -114,6 +118,17 @@ private:
     void refreshLocks();
     void commitLockSnapshot();
     void updateLockDetails();
+    struct SnapshotSource {
+        QString profileId;
+        quint64 epoch = 0;
+        QString user;
+        QString description;
+    };
+    [[nodiscard]] SnapshotSource sampledSource() const;
+    [[nodiscard]] bool matchesActiveSource(const SnapshotSource& source) const;
+    [[nodiscard]] QString lockReport() const;
+    static bool saveLockReport(const QString& path, const QByteArray& report, QString& error);
+    [[nodiscard]] QString lockRecordDetails(const LockWaitRecord& record) const;
     void applyLockSelection(int recordIndex);
     void applyLockFilter();
     void beginLockSessionAction(PendingSessionAction action, bool blocker);
@@ -158,6 +173,10 @@ private:
     void cancelSelectedSessionOperation();
     void closeSelectedSession();
     void beginSessionAction(PendingSessionAction action);
+    void startSessionValidation(qint64 id, qint64 sequence);
+    void finishBatchSession(const QString& outcome, bool stop = false);
+    QList<int> selectedSessionRows() const;
+    bool validSessionTarget(int row) const;
     void runValidatedSessionAction();
     void updateSessionDetails();
     void applySessionFilters();
@@ -166,7 +185,7 @@ private:
     void finalizeSessionSnapshot();
     void applyPendingSessionActionOutcome(bool lockPage);
     void refreshSessionFilterValues();
-    void restoreSessionContext();
+    void restoreSessionContext(const QSet<QString>& selected, const QString& current);
     [[nodiscard]] QueryBatch presentSessionBatch(const QueryBatch& batch);
     [[nodiscard]] int sessionColumn(const QString& name) const;
     [[nodiscard]] QString sessionValue(int row, const QString& name) const;
@@ -174,6 +193,7 @@ private:
     [[nodiscard]] qint64 selectedSessionNumber(const QString& name) const;
     [[nodiscard]] QString selectedSessionKey() const;
     void handleState(SessionState state, const QString& detail);
+    void updateConnectionContext();
     void handleBatch(const QueryBatch& batch);
     void populate(QTableWidget* table, const QueryBatch& batch, bool append);
     [[nodiscard]] bool collectManagementBatch(const QueryBatch& batch);
@@ -196,6 +216,7 @@ private:
     ConnectionProfile profile_;
     ConnectionProfile pendingProfile_;
     SessionState state_ = SessionState::Disconnected;
+    QString stateDetail_ = QStringLiteral("未连接");
     Request request_ = Request::None;
     bool slowFallbackAttempted_ = false;
     bool firstBatch_ = true;
@@ -215,7 +236,13 @@ private:
     bool verifyingSessionFromLocks_ = false;
     bool verifiedSessionExists_ = false;
     bool verifiedSessionIdentityValid_ = false;
-    QString sessionSelectionKey_;
+    QList<QPair<qint64, qint64>> batchTargets_;
+    QStringList batchOutcomes_;
+    quint64 sessionGeneration_ = 0;
+    SnapshotSource sessionSource_;
+    SnapshotSource lockSource_;
+    QString samplingStartedAt_;
+    QString fullSqlSessionKey_;
     int sessionScrollValue_ = 0;
     int sessionSortColumn_ = -1;
     Qt::SortOrder sessionSortOrder_ = Qt::AscendingOrder;
@@ -233,7 +260,6 @@ private:
     QStringList pendingSessionColumns_;
     QVector<QStringList> pendingSessionRows_;
     QStringList sessionMissingFields_;
-    QString sessionLastRefresh_;
     QString pendingSessionActionOutcome_;
     bool pendingSessionOutcomeForLocks_ = false;
     QThread* sessionThread_ = nullptr;
@@ -298,6 +324,7 @@ private:
     QComboBox* sessionPresetFilter_ = nullptr;
     QLineEdit* sessionIpFilter_ = nullptr;
     QLineEdit* sessionAppFilter_ = nullptr;
+    QLineEdit* sessionSqlFilter_ = nullptr;
     QCheckBox* userSessionsOnly_ = nullptr;
     QCheckBox* currentUserOnly_ = nullptr;
     QCheckBox* hideClientSessions_ = nullptr;
@@ -316,14 +343,14 @@ private:
     QPushButton* loadSessionSql_ = nullptr;
     QPushButton* copySessionSql_ = nullptr;
     QPushButton* openSessionSql_ = nullptr;
+    QPushButton* explainSessionSql_ = nullptr;
     QPushButton* openSessionLocks_ = nullptr;
-    QToolButton* sessionActionMenu_ = nullptr;
-    QAction* copySessionSummary_ = nullptr;
-    QAction* cancelSessionOperation_ = nullptr;
-    QAction* closeSession_ = nullptr;
+    QPushButton* cancelSessionOperation_ = nullptr;
+    QPushButton* closeSession_ = nullptr;
     QPushButton* refreshLocks_ = nullptr;
     QPushButton* fitLockGraph_ = nullptr;
     QPushButton* copyLockDetails_ = nullptr;
+    QPushButton* exportLockReport_ = nullptr;
     QPushButton* openBlockerSql_ = nullptr;
     QPushButton* openWaiterSql_ = nullptr;
     QPushButton* cancelBlockerOperation_ = nullptr;
@@ -366,6 +393,8 @@ private:
     QString lockSelectionKey_;
     QString lockIncidentSql_;
     QString lockIncidentError_;
+    QString lockIncidentProfileId_;
+    bool lockIncidentAwaitingConnection_ = false;
     DbaManagementAccumulator tablespaceResult_;
     DbaManagementAccumulator dataFileResult_;
     DbaManagementAccumulator userResult_;

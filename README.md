@@ -8,7 +8,7 @@
 
 ## 下载安装
 
-从 [GitHub Release v1.4.49](https://github.com/ReidJiangwu/dm_sql_developer/releases/tag/v1.4.49) 下载对应平台的安装包，对照发布页的 SHA-256 核验文件。当前源码版本为 1.4.50。安装包随附达梦 DM8 开发版 DPI 运行库和调试器组件，使用这些组件须遵守达梦适用许可。
+从 [GitHub Release v1.4.49](https://github.com/ReidJiangwu/dm_sql_developer/releases/tag/v1.4.49) 下载对应平台的安装包，对照发布页的 SHA-256 核验文件。当前源码版本为 1.4.70。安装包随附达梦 DM8 开发版 DPI 运行库和调试器组件，使用这些组件须遵守达梦适用许可。
 
 - **Windows x64**：运行 `GzydDmTools-Community-1.4.49-windows-x64-setup.exe`，按向导安装。
 - **macOS**：打开 `GzydDmTools-Community-1.4.49-macos-x64.pkg`，按系统安装器提示操作。安装包内含 Wine。Apple 芯片 Mac 需要 Rosetta 2。

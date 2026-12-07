@@ -3,10 +3,14 @@
 #include "../codeintel/LanguageServerClient.h"
 #include "../data/MetadataTypes.h"
 
+#include <QHash>
+#include <QMutex>
 #include <QSet>
 #include <QPointer>
 #include <QWidget>
 #include <QVariantMap>
+#include <QWaitCondition>
+#include <memory>
 
 class QComboBox;
 class QLabel;
@@ -17,7 +21,9 @@ class QTimer;
 class QTabWidget;
 class QTableWidget;
 class QTreeWidget;
+class QTreeWidgetItem;
 class SqlEditor;
+class QToolBar;
 
 class ProgramDocumentWidget final : public QWidget {
     Q_OBJECT
@@ -27,6 +33,19 @@ public:
     ~ProgramDocumentWidget() override;
 
     [[nodiscard]] const ObjectKey& primaryKey() const;
+    [[nodiscard]] const QSet<int>& bodyBreakpointLines() const { return bodyBreakpointLines_; }
+    struct SavedBreakpoint {
+        ObjectKey package;
+        int line;
+        bool enabled;
+    };
+    [[nodiscard]] static QList<SavedBreakpoint> savedBreakpoints(
+        const QString& connectionId, const QList<ObjectKey>& openPackages);
+    // Returns -1 for an ambiguous location, 0 for no hit, or a package-body line.
+    static int cachedBreakpointLine(const ObjectKey& body, const QString& method,
+        int reportedLine, const QString& statement, bool& anyEnabled);
+    [[nodiscard]] int bodyDebugLine(const QString& method, int reportedLine,
+        const QString& statement) const;
     [[nodiscard]] bool accepts(const ObjectKey& key) const;
     [[nodiscard]] ObjectKey currentKey() const;
     [[nodiscard]] QString currentSource() const;
@@ -34,6 +53,7 @@ public:
     [[nodiscard]] bool isBusy() const;
     [[nodiscard]] QString activityDisplay() const;
     [[nodiscard]] QString displayName() const;
+    [[nodiscard]] QString tabTitle() const;
     [[nodiscard]] static bool isDebuggableMember(
         const QString& sourceUnit, const QString& role, const QString& memberKind);
     void setLoading(const ObjectKey& key);
@@ -50,7 +70,8 @@ public:
     void formatCurrent();
     [[nodiscard]] bool saveCurrentToFile();
     // A nonpositive line selects the source unit without moving its cursor.
-    void navigateToLocation(const ObjectKey& key, int line, int column);
+    QToolBar* createSourceDebugToolbar(QObject* session);
+    void navigateToLocation(const ObjectKey& key, int line, int column, bool selectLine = false);
 
 signals:
     void compilationFinished(bool succeeded);
@@ -68,9 +89,11 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
-    void flushCursorState();
+    void flushCursorState(bool force = false);
     QTimer* cursorSaveTimer_ = nullptr;
     QVariantMap pendingCursorState_;
+    bool tabMemberRefreshPending_ = false;
+    QHash<QString, QPair<int, int>> pendingEditorCursors_;
     void clearErrorTextSelection();
     SqlEditor* editorFor(const ObjectKey& key) const;
     QHash<const SqlEditor*, QPair<int, bool>> nonBlankSource_;
@@ -92,12 +115,17 @@ private:
     void showDifference(const ObjectKey& key, const QString& databaseSource,
         const QString& baseSource = {}, const QString& localSource = {});
     [[nodiscard]] static QString sourceFingerprint(const QString& source);
-    void saveCurrentDraft();
+    void saveCurrentDraft(bool closing = false);
     void refreshCurrent();
     void navigateToError(int row);
     void requestPendingSymbols();
     void rebuildMembers();
-    void refreshMemberRows(bool specChanged, bool bodyChanged);
+    void refreshMemberRows(bool specChanged, bool bodyChanged, bool preserveTabCache = false);
+    void switchMemberRows();
+    void clearCachedMemberRows();
+    void updateMemberSummary();
+    QHash<int, QList<QTreeWidgetItem*>> cachedMemberRows_;
+    int displayedMemberSource_ = -1;
     void queueMemberUpdate(SqlEditor* editor);
     QSet<SqlEditor*> dirtyMemberEditors_;
     QHash<SqlEditor*, quint64> savedDraftVersions_;
@@ -105,8 +133,11 @@ private:
 
     ObjectKey key_;
     QTabWidget* sourceTabs_ = nullptr;
+    QToolBar* sourceDebugToolbar_ = nullptr;
+    QPointer<QObject> sourceDebugSession_;
     SqlEditor* specification_ = nullptr;
     SqlEditor* body_ = nullptr;
+    QSet<int> bodyBreakpointLines_;
     QTableWidget* errors_ = nullptr;
     QTableWidget* columns_ = nullptr;
     QTableWidget* dependencies_ = nullptr;
@@ -134,6 +165,7 @@ private:
     QTimer* symbolTimer_ = nullptr;
     QSet<SqlEditor*> pendingSymbolEditors_;
     QSet<SqlEditor*> loadedSourceEditors_;
+    QSet<SqlEditor*> refreshingSourceEditors_;
     QSet<SqlEditor*> symbolRequestsInFlight_;
     QVector<CodeSymbol> specificationSymbols_;
     QVector<CodeSymbol> bodySymbols_;
@@ -159,7 +191,22 @@ private:
     ObjectKey pendingNavigationKey_;
     int pendingNavigationLine_ = 0;
     int pendingNavigationColumn_ = 0;
+    bool pendingNavigationSelectLine_ = false;
+    struct DraftWriteState {
+        QMutex mutex;
+        QHash<QString, quint64> latestTickets;
+        quint64 nextTicket = 0;
+    };
+    struct CursorWriteState {
+        QMutex mutex;
+        QWaitCondition finished;
+        QVariantMap pendingValues;
+        bool writing = false;
+    };
     qint64 latestDiffRequest_ = 0;
     QString pendingMergedSource_;
     ObjectKey pendingDiffKey_;
+    quint64 pendingDiffVersion_ = 0;
+    std::shared_ptr<DraftWriteState> draftWriteState_ = std::make_shared<DraftWriteState>();
+    std::shared_ptr<CursorWriteState> cursorWriteState_ = std::make_shared<CursorWriteState>();
 };

@@ -218,10 +218,9 @@ QVector<EnvironmentDifference> DatabaseEnvironment::compare(
         difference.policy = effectiveChangePolicyLabel(item);
         difference.severity = item.metadata.severity;
         difference.description = parameterSummary(item);
-        difference.details = parameterDetails(item);
-        difference.details += QStringLiteral("\n\n当前侧系统值：%1；目标侧系统值：%2。")
+        difference.comparisonContext = QStringLiteral("当前侧系统值：%1；目标侧系统值：%2。")
             .arg(difference.leftValue, difference.rightValue);
-        if (!leftPresent) difference.details += QStringLiteral("\n当前侧未返回此项；本行说明来自目标侧，不能直接用于修改当前实例。");
+        if (!leftPresent) difference.comparisonContext += QStringLiteral("\n当前侧未返回此项；本行说明来自目标侧，不能直接用于修改当前实例。");
         difference.synchronization = synchronizationDescription(item);
         difference.parameter = item;
         difference.judgement = !leftPresent || !other ? QStringLiteral("一侧未返回，不等于参数不受支持")
@@ -230,10 +229,11 @@ QVector<EnvironmentDifference> DatabaseEnvironment::compare(
             if (item.fileValue != other->fileValue) difference.judgement += QStringLiteral("；文件值不同");
             if (replaySynchronized(item.name) && item.currentValue != other->currentValue)
                 difference.judgement += QStringLiteral("；核对日志重演与同步状态");
-            difference.details += QStringLiteral("\n\n当前侧原始系统值：%1；文件值：%2\n目标侧原始系统值：%3；文件值：%4\n"
+            difference.comparisonContext += QStringLiteral("\n\n当前侧原始系统值：%1；文件值：%2\n目标侧原始系统值：%3；文件值：%4\n"
                 "主备规则：%5\n静态参数可能只同步文件、等待重启；会话值不参与一致性判定。跨版本同步受限制，差异不代表自动故障结论。")
                 .arg(item.currentValue, item.fileValue, other->currentValue, other->fileValue, difference.synchronization);
         }
+        difference.details = parameterDetails(item) + QStringLiteral("\n\n") + difference.comparisonContext;
         differences.append(std::move(difference));
     };
     for (const EnvironmentParameter& item : left) {

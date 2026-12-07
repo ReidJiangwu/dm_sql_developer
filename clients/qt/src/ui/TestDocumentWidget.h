@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/ConnectionProfile.h"
+#include "../core/DmdbgProtocol.h"
 #include "../data/DebuggerTypes.h"
 #include "../data/MetadataTypes.h"
 #include "../data/TestTypes.h"
@@ -12,6 +13,8 @@
 #include <QSet>
 #include <QStringList>
 #include <QWidget>
+#include <functional>
+#include <utility>
 
 class DpiSession;
 class DmdbgProcessAdapter;
@@ -29,13 +32,19 @@ class QThread;
 class QTimer;
 class QToolButton;
 class SqlEditor;
-struct DmdbgFrameInfo;
+
+class QToolBar;
 
 class TestDocumentWidget final : public QWidget {
     Q_OBJECT
     friend class TestDocumentWidgetTestAccess;
 
 public:
+    enum class PackageBreakpoint { None, Pending, Hit, Unmapped };
+    using PackageBreakpointLookup = std::function<PackageBreakpoint(const DmdbgFrameInfo&, int& sourceLine)>;
+    void setPackageBreakpointLookup(PackageBreakpointLookup lookup) {
+        packageBreakpointLookup_ = std::move(lookup);
+    }
     explicit TestDocumentWidget(ObjectKey key, QWidget* parent = nullptr, int documentNumber = 1);
     ~TestDocumentWidget() override;
 
@@ -82,11 +91,17 @@ public:
     void executeTest();
     [[nodiscard]] bool canExecute() const;
     void cancelCurrentTask();
+    void showBreakpointList();
+    [[nodiscard]] bool debugSessionActive() const;
+    void populateSourceDebugToolbar(QToolBar* toolbar);
 
 signals:
     void statusChanged();
+    void debugControlsChanged();
+    void sourceDebugReturnRequested();
     void errorFrameActivated(RuntimeErrorFrame frame);
     void dmdbgCredentialRequested();
+    void packageBreakpointReached(QString schema, QString packageName, int line);
     void objectDrillRequested(ObjectKey context, QStringList parts);
 
 private:
@@ -100,6 +115,7 @@ private:
     void updateGeneratedScript();
     [[nodiscard]] TestInvocation invocationFromEditor() const;
     void applyResult(const TestExecutionResult& result);
+    void showRoutineCalls(const TestExecutionResult& result);
     void activateErrorFrame(int row);
     void setTransactionState(TestTransactionState state);
     [[nodiscard]] bool confirmExecution(const ProgramTarget& target) const;
@@ -108,12 +124,19 @@ private:
     void updateDebugActions();
     [[nodiscard]] static QString findDmdbg(const QString& applicationDirectory);
     void beginDebugging();
+    enum class DebugAction { None, Continue, StepInto, StepOver, StepOut };
+    [[nodiscard]] bool canQueueDebugAction() const;
+    void requestDebugAction(DebugAction action);
+    bool dispatchQueuedDebugAction();
+    void continueToBreakpoint();
+    bool advanceToPackageBreakpoint(const DmdbgFrameInfo& location);
     void runPendingDebug();
     void configureDmdbgTarget();
     void showDebugMessages();
     void appendDmdbgResponse(const QString& command, const QString& response);
     void addBreakpoint(int line);
     void removeSelectedBreakpoint();
+    void removeBreakpoint(int line);
     void refreshBreakpointTable();
     void synchronizePendingBreakpoints();
     void addWatchExpression();
@@ -122,6 +145,7 @@ private:
     void updateWatchValue(const QString& expression, const QString& value);
     void handleDmdbgCommandFailure(const QString& command, const QString& detail);
     void showDebugLocation(const DmdbgFrameInfo& location);
+    void presentDebugLocation(const DmdbgFrameInfo& location);
     void refreshDebugViews();
     void requestNextWatch();
     void applyPendingWorkspaceArguments();
@@ -149,6 +173,8 @@ private:
     QTableWidget* arguments_ = nullptr;
     QTableWidget* outputs_ = nullptr;
     QTableWidget* errors_ = nullptr;
+    QTableWidget* routineCalls_ = nullptr;
+    QLabel* routineCallStatus_ = nullptr;
     QPlainTextEdit* scriptOutput_ = nullptr;
     QPlainTextEdit* messages_ = nullptr;
     QAction* clearMessages_ = nullptr;
@@ -157,6 +183,14 @@ private:
     QWidget* parameterOutputs_ = nullptr;
     QWidget* dbmsOutputPane_ = nullptr;
     QLabel* debugStatus_ = nullptr;
+    QString debugTransportDetail_;
+    QString debugSessionError_;
+    QWidget* debugSourcePane_ = nullptr;
+    QLabel* debugSourceLocation_ = nullptr;
+    QPlainTextEdit* debugSourceText_ = nullptr;
+    QTabWidget* debugTabs_ = nullptr;
+    DmdbgFrameInfo displayedDebugLocation_;
+    int activeDebugFrame_ = 0;
     QTabWidget* resultTabs_ = nullptr;
     QPushButton* run_ = nullptr;
     QPushButton* stop_ = nullptr;
@@ -169,6 +203,7 @@ private:
     QPushButton* stepOver_ = nullptr;
     QPushButton* stepOut_ = nullptr;
     QPushButton* stopDebug_ = nullptr;
+    QAction* finishDebugFromMessages_ = nullptr;
     QPushButton* addBreakpoint_ = nullptr;
     QPushButton* removeBreakpoint_ = nullptr;
     QPushButton* clearBreakpoints_ = nullptr;
@@ -183,6 +218,7 @@ private:
     QTableWidget* watchTable_ = nullptr;
     QTableWidget* breakpointTable_ = nullptr;
     QMap<int, int> breakpoints_;
+    QSet<int> disabledBreakpointLines_;
     QMap<QString, QString> watches_;
     QHash<QString, int> watchRows_;
     QList<int> pendingBreakpointLines_;
@@ -204,11 +240,14 @@ private:
     bool pendingDebugRun_ = false;
     bool pendingEntryBreakpoint_ = false;
     bool deferredEntryBreakpoint_ = false;
+    DebugAction queuedDebugAction_ = DebugAction::None;
     int entryBreakpointNumber_ = 0;
     enum class DmdbgSetupStage { None, OutputSql, OutputRun, TargetSql };
     DmdbgSetupStage dmdbgSetupStage_ = DmdbgSetupStage::None;
     QString pendingDmdbgSql_;
     bool dmdbgPaused_ = false;
+    PackageBreakpointLookup packageBreakpointLookup_;
+    bool tracingPackage_ = false;
     bool debugRunConfirmationPending_ = false;
     bool updatingScript_ = false;
     bool updatingArguments_ = false;

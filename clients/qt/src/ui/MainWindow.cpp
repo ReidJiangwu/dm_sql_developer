@@ -1,8 +1,12 @@
+#include <QScopeGuard>
+#include <QtCore/qt_windows.h>
+#include <Scintilla.h>
 #include "SearchField.h"
 #include "InterfaceIcons.h"
 #include "../core/ProductFeatures.h"
 #include "SaveFileDialog.h"
 #include "ConnectionProfileTree.h"
+#include "ConnectionSelectorMenu.h"
 #include "ConnectionExport.h"
 #include "../core/AppPaths.h"
 #include "../core/SettingsSnapshot.h"
@@ -18,6 +22,7 @@
 #include "CompactTabNavigation.h"
 #include "NavigationTabWidget.h"
 #include "MainWindow.h"
+#include "SingleLineStatusLabel.h"
 #include "DatabaseVersionPanel.h"
 #include "MacDisplayScale.h"
 #include "WrappingControlLayout.h"
@@ -27,10 +32,12 @@
 #include "ObjectDropProgressDialog.h"
 #include "../data/PackageBodyBackupStore.h"
 #include "HelpDocumentDialog.h"
+#include "JsonDocumentEditor.h"
 #include "../core/LegacyDataMigration.h"
 
 #include "../codeintel/LanguageServerClient.h"
 #include "../core/CommandScript.h"
+#include "../core/DbaDiagnostics.h"
 #include "ConnectionDialog.h"
 #include "ConnectionFailureDialog.h"
 #include "CommandDocumentWidget.h"
@@ -51,6 +58,7 @@
 #include "RoleEditorDocumentWidget.h"
 #include "UserEditorDocumentWidget.h"
 #include "TestDocumentWidget.h"
+#include "../core/DmdbgProtocol.h"
 #include "TestDataDialog.h"
 #include "Theme.h"
 #include "VersionNotesDialog.h"
@@ -65,6 +73,7 @@
 #include "../data/DpiSession.h"
 #include "../core/ConnectionStore.h"
 #include "../security/CredentialStore.h"
+#include "DocumentConnectionSupport.h"
 #include "../data/MetadataSnapshotStore.h"
 
 #include <QAction>
@@ -285,11 +294,11 @@ BulkUnsavedChoice askBulkUnsavedChanges(QWidget* parent, int count) {
     prompt.setProperty("closePrompt", true);
     prompt.setText(QStringLiteral("退出前保存修改？"));
     prompt.setInformativeText(QStringLiteral("有 %1 个 SQL／Test Script 尚未保存。\n"
-        "可以全部保存、放弃修改，或逐个确认。").arg(count));
+        "可以全部保存、全部丢弃，或逐个确认。").arg(count));
     QPushButton* saveAll = prompt.addButton(
         QStringLiteral("全部保存"), QMessageBox::AcceptRole);
     QPushButton* discardAll = prompt.addButton(
-        QStringLiteral("全部放弃"), QMessageBox::DestructiveRole);
+        QStringLiteral("全部丢弃"), QMessageBox::DestructiveRole);
     QPushButton* review = prompt.addButton(
         QStringLiteral("逐个处理"), QMessageBox::ActionRole);
     QPushButton* cancel = prompt.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
@@ -697,7 +706,7 @@ MainWindow::MainWindow(
     startupSplash_ = startupSplash;
     setObjectName(QStringLiteral("mainWindow"));
     setWindowTitle(applicationWindowTitle());
-    setMinimumSize(960, 640);
+    setMinimumSize(800, 600);
     resize(1360, 820);
     setDockOptions(QMainWindow::AnimatedDocks
         | QMainWindow::AllowNestedDocks
@@ -938,18 +947,8 @@ bool MainWindow::restoreWorkspace(const QString& workspaceRoot) {
 
 void MainWindow::saveWorkspace() {
     if (workspaceSessionId_.isEmpty()) return;
-    saveWorkspace(currentWorkspaceRoot());
-
-    SettingsSnapshot settings;
-    settings.setValue(QStringLiteral("workspace/geometry"), saveGeometry());
-    settings.setValue(QStringLiteral("workspace/uiScaleLayout"), Theme::windowScaleState(*this));
-    settings.setValue(QStringLiteral("workspace/windowState"), saveState(kWindowStateVersion));
-    settings.setValue(QStringLiteral("workspace/primaryToolBarVisible"),
-        primaryToolBar_ != nullptr && primaryToolBar_->isVisible());
-    rememberNavigationView();
-    settings.setValue(QStringLiteral("workspace/activeLayoutPreset"), navigationViewKey());
-    QSettings stored;
-    if (settings.writeChanges(stored)) stored.sync();
+    const QString workspaceRoot = currentWorkspaceRoot();
+    saveWorkspace(workspaceRoot);
 }
 
 void MainWindow::saveWorkspace(const QString& workspaceRoot) {
@@ -969,12 +968,22 @@ void MainWindow::saveWorkspace(const QString& workspaceRoot) {
             ++restorableDocumentCount;
         }
     }
-    settings.setValue(workspaceRoot + QStringLiteral("/geometry"), saveGeometry());
-    settings.setValue(workspaceRoot + QStringLiteral("/uiScaleLayout"), Theme::windowScaleState(*this));
-    settings.setValue(workspaceRoot + QStringLiteral("/windowState"),
-        saveState(kWindowStateVersion));
-    settings.setValue(workspaceRoot + QStringLiteral("/primaryToolBarVisible"),
-        primaryToolBar_ != nullptr && primaryToolBar_->isVisible());
+    const QByteArray geometry = saveGeometry();
+    const auto uiScaleLayout = Theme::windowScaleState(*this);
+    const QByteArray windowState = saveState(kWindowStateVersion);
+    const bool primaryBarVisible = primaryToolBar_ != nullptr && primaryToolBar_->isVisible();
+    settings.setValue(workspaceRoot + QStringLiteral("/geometry"), geometry);
+    settings.setValue(workspaceRoot + QStringLiteral("/uiScaleLayout"), uiScaleLayout);
+    settings.setValue(workspaceRoot + QStringLiteral("/windowState"), windowState);
+    settings.setValue(workspaceRoot + QStringLiteral("/primaryToolBarVisible"), primaryBarVisible);
+    if (workspaceRoot == currentWorkspaceRoot()) {
+        settings.setValue(QStringLiteral("workspace/geometry"), geometry);
+        settings.setValue(QStringLiteral("workspace/uiScaleLayout"), uiScaleLayout);
+        settings.setValue(QStringLiteral("workspace/windowState"), windowState);
+        settings.setValue(QStringLiteral("workspace/primaryToolBarVisible"), primaryBarVisible);
+        rememberNavigationView();
+        settings.setValue(QStringLiteral("workspace/activeLayoutPreset"), navigationViewKey());
+    }
     settings.setValue(workspaceRoot + QStringLiteral("/currentDocument"),
         documentTabs_->currentIndex());
     decltype(savedWorkspaceTexts_) nextTexts;
@@ -1152,7 +1161,7 @@ void MainWindow::beginWorkspaceSession() {
 
     workspaceSnapshotTimer_ = new QTimer(this);
     workspaceSnapshotTimer_->setObjectName(QStringLiteral("workspaceSnapshotTimer"));
-    workspaceSnapshotTimer_->setInterval(5'000);
+    workspaceSnapshotTimer_->setInterval(15'000);
     connect(workspaceSnapshotTimer_, &QTimer::timeout, this, [this]() {
         if (persistUserState_) saveWorkspace();
     });
@@ -1781,6 +1790,17 @@ void MainWindow::createCentralWorkspace() {
                     this, &MainWindow::refreshFindReplaceTarget, Qt::UniqueConnection);
             }
             for (SqlEditor* editor : page->findChildren<SqlEditor*>()) {
+                if (qobject_cast<ProgramDocumentWidget*>(page)) {
+                    connect(editor, &QPlainTextEdit::cursorPositionChanged,
+                        this, &MainWindow::scheduleProgramEditorActions, Qt::UniqueConnection);
+                    connect(editor, &QPlainTextEdit::selectionChanged,
+                        this, &MainWindow::scheduleProgramEditorActions, Qt::UniqueConnection);
+                    connect(editor, &QPlainTextEdit::undoAvailable,
+                        this, &MainWindow::scheduleProgramEditorActions, Qt::UniqueConnection);
+                    connect(editor, &QPlainTextEdit::redoAvailable,
+                        this, &MainWindow::scheduleProgramEditorActions, Qt::UniqueConnection);
+                    continue;
+                }
                 connect(editor, &QPlainTextEdit::cursorPositionChanged,
                     this, &MainWindow::scheduleDocumentActionsUpdate, Qt::UniqueConnection);
                 connect(editor, &QPlainTextEdit::cursorPositionChanged,
@@ -1848,6 +1868,7 @@ void MainWindow::createCentralWorkspace() {
 }
 
 bool MainWindow::isExecutionDocumentBusy(QWidget* page) const {
+    if (const auto* program = qobject_cast<const ProgramDocumentWidget*>(page)) return program->isBusy();
     if (const auto* document = qobject_cast<const SqlDocumentWidget*>(page)) {
         return document->isBusy();
     }
@@ -2768,6 +2789,7 @@ void MainWindow::createMetadataService() {
                 ? ConnectionProfile{} : profile;
             failedMetadataProfileId_.clear();
             failedMetadataProfileName_.clear();
+            failedMetadataConnectionLost_ = false;
             metadataLastHealthyAt_ = QDateTime::currentDateTime();
             metadataHealthFailure_.clear();
             metadataProbeWarning_.clear();
@@ -2804,6 +2826,16 @@ void MainWindow::createMetadataService() {
                     }, Qt::QueuedConnection);
             }
             updateDocumentActions();
+            if (deferredObjectDrill_.has_value()) {
+                DeferredObjectDrill drill = std::move(*deferredObjectDrill_);
+                deferredObjectDrill_.reset();
+                if (!drill.source.isNull() && drill.context.connectionId == profile.id) {
+                    if (drill.context.schema.trimmed().isEmpty()) {
+                        drill.context.schema = profile.user.trimmed().toUpper();
+                    }
+                    requestObjectDrill(drill.source.data(), std::move(drill.context), std::move(drill.parts));
+                }
+            }
         });
     connect(metadataService_, &MetadataService::connectionHealthChecked, this,
         [this](bool healthy, const SessionError& error, quint64 generation) {
@@ -2913,6 +2945,64 @@ void MainWindow::createMetadataService() {
         [this](const RuntimeErrorFrame& frame, quint64 generation) {
             if (generation != metadataGeneration_) return;
             openResolvedRuntimeErrorFrame(metadataProfile_.id, frame);
+        });
+    connect(metadataService_, &MetadataService::compileBlockersReady, this,
+        [this](quint64 requestId, ProgramCompileRequest request,
+            const QVector<QStringList>& blockers, quint64 generation) {
+            const QPointer<ProgramDocumentWidget> program = pendingCompilePrechecks_.take(requestId);
+            if (generation != metadataGeneration_ || program.isNull()) return;
+            if (blockers.isEmpty()) {
+                QMetaObject::invokeMethod(metadataService_,
+                    [this, request = std::move(request), generation]() mutable {
+                        metadataService_->compileProgram(std::move(request), generation);
+                    }, Qt::QueuedConnection);
+                return;
+            }
+            QVector<qint64> sessionIds;
+            QStringList summaryLines;
+            for (const QStringList& row : blockers) {
+                bool ok = false;
+                const qint64 sid = row.value(0).trimmed().toLongLong(&ok);
+                if (ok && sid > 0 && !sessionIds.contains(sid)) sessionIds.append(sid);
+                const QString ip = DbaDiagnostics::normalizeClientIp(row.value(2));
+                const QString app = row.value(3).trimmed().isEmpty()
+                    ? QStringLiteral("中间件/未知应用") : row.value(3).trimmed();
+                const QString sec = row.value(5).trimmed();
+                const QString sqlSnippet = row.value(6).simplified().left(80);
+                summaryLines.append(QStringLiteral("• 会话 %1｜IP：%2｜应用：%3｜已持续 %4 秒\n  %5")
+                    .arg(row.value(0), ip.isEmpty() ? QStringLiteral("未知") : ip, app,
+                        sec.isEmpty() ? QStringLiteral("—") : sec, sqlSnippet));
+                if (summaryLines.size() >= 6) break;
+            }
+            QMessageBox prompt(QMessageBox::Warning, QStringLiteral("检测到可能的阻塞会话"),
+                QStringLiteral("检测到 %1 个会话正在占用或访问与 %2 相关的对象，直接编译可能导致 -6407 锁超时：\n\n%3")
+                    .arg(blockers.size()).arg(request.key.name, summaryLines.join(QLatin1Char('\n'))),
+                QMessageBox::NoButton, this);
+            auto* killAndCompile = prompt.addButton(QStringLiteral("断开并编译"), QMessageBox::DestructiveRole);
+            auto* compileDirectly = prompt.addButton(QStringLiteral("直接编译"), QMessageBox::AcceptRole);
+            auto* cancel = prompt.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+            prompt.setDefaultButton(cancel);
+            prompt.setEscapeButton(cancel);
+            prompt.exec();
+            if (prompt.clickedButton() == killAndCompile && !sessionIds.isEmpty()) {
+                showObjectBrowserActivity(QStringLiteral("正在断开 %1 个阻塞会话并继续编译…").arg(sessionIds.size()));
+                QMetaObject::invokeMethod(metadataService_,
+                    [this, sessionIds, request = std::move(request), generation]() mutable {
+                        metadataService_->closeSessionsAndCompile(sessionIds, std::move(request), generation);
+                    }, Qt::QueuedConnection);
+                return;
+            }
+            if (prompt.clickedButton() == compileDirectly) {
+                QMetaObject::invokeMethod(metadataService_,
+                    [this, request = std::move(request), generation]() mutable {
+                        metadataService_->compileProgram(std::move(request), generation);
+                    }, Qt::QueuedConnection);
+                return;
+            }
+            ProgramCompileResult cancelled{request.key, false, 0, 0, 0,
+                QStringLiteral("检测到阻塞会话，已取消本次编译。")};
+            cancelled.skipped = true;
+            (void)program->applyCompileResult(cancelled);
         });
     connect(metadataService_, &MetadataService::objectReferenceResolved, this,
         [this](quint64 requestId, const QStringList& parts,
@@ -3084,10 +3174,6 @@ void MainWindow::createMetadataService() {
             if (ProgramDocumentWidget* program = findProgram(source.key)) {
                 program->applySource(source);
 
-                const int index = documentTabs_->indexOf(program);
-                if (index >= 0) {
-                    documentTabs_->setTabText(index, program->displayName());
-                }
             }
         });
     connect(metadataService_, &MetadataService::programSourceFailed, this,
@@ -3321,10 +3407,6 @@ void MainWindow::createMetadataService() {
             }
             if (ProgramDocumentWidget* program = findProgram(result.key)) {
                 const bool shouldReload = program->applyCompileResult(result);
-                const int index = documentTabs_->indexOf(program);
-                if (index >= 0) {
-                    documentTabs_->setTabText(index, program->displayName());
-                }
                 syncWindowBrowser();
                 if (result.succeeded && shouldReload) {
                     QMetaObject::invokeMethod(metadataService_, [this, result, generation]() {
@@ -3484,7 +3566,7 @@ void MainWindow::createMetadataService() {
                 result.setTextFormat(Qt::PlainText);
                 result.setInformativeText(QStringLiteral("展开“详细信息”查看和复制失败原因及状态记录问题。成功删除的对象无法通过回滚恢复。"));
                 result.setDetailedText(failures.join(QLatin1Char('\n')));
-                result.button(QMessageBox::Ok)->setText(QStringLiteral("关闭结果"));
+                result.button(QMessageBox::Ok)->setText(QStringLiteral("关闭"));
                 result.exec();
             }
         });
@@ -3534,10 +3616,12 @@ void MainWindow::createMetadataService() {
             if (connectionAttempt) {
                 pendingMetadataProfile_ = {};
                 pendingApplicationRoleSwitch_ = RequiredDatabaseRole::AnyOpen;
+                deferredObjectDrill_.reset();
             }
             if (connectionAttempt && failedProfileId != metadataProfile_.id) {
                 failedMetadataProfileId_ = failedProfileId;
                 failedMetadataProfileName_ = failedProfileName;
+                failedMetadataConnectionLost_ = false;
                 metadataHealthFailure_ = error.message;
             }
             if (connectionAttempt) {
@@ -3672,6 +3756,7 @@ void MainWindow::createActionsAndMenus() {
         if (SqlEditor* editor = currentEditableSqlEditor(documentTabs_)) editor->redo();
     });
     editMenu->addAction(redoAction_);
+    connect(editMenu, &QMenu::aboutToShow, this, [this]() { updateEditingActions(true); });
     editMenu->addSeparator();
     commentSelectionAction_ = editMenu->addAction(
         InterfaceIcons::icon(QStringLiteral(":/icons/comment-selection.svg")), QStringLiteral("注释选区"));
@@ -3810,7 +3895,7 @@ void MainWindow::createActionsAndMenus() {
             document->executePlanCurrentSql();
         }
     });
-    sessionMenu->addAction(executePlanAction_);
+
     stopAction_ = new QAction(
         InterfaceIcons::icon(QStringLiteral(":/icons/stop.svg")), QStringLiteral("停止"), this);
     stopAction_->setToolTip(QStringLiteral("取消当前 SQL Window 正在执行的任务"));
@@ -3851,6 +3936,59 @@ void MainWindow::createActionsAndMenus() {
         }
     });
     sessionMenu->addAction(rollbackAction_);
+    sessionMenu->addSeparator();
+    auto* breakpointList = sessionMenu->addAction(QStringLiteral("断点列表…"));
+    breakpointList->setObjectName(QStringLiteral("sessionBreakpointList"));
+    connect(breakpointList, &QAction::triggered, this, [this] {
+        if (auto* test = currentTestDocument()) {
+            test->showBreakpointList();
+            return;
+        }
+        const auto* current = qobject_cast<ProgramDocumentWidget*>(documentTabs_->currentWidget());
+        const QString connectionId = current ? current->primaryKey().connectionId : metadataProfile_.id;
+        QList<ObjectKey> openPackages;
+        for (int index = 0; index < documentTabs_->count(); ++index) {
+            const auto* program = qobject_cast<ProgramDocumentWidget*>(documentTabs_->widget(index));
+            if (program && program->primaryKey().connectionId == connectionId
+                    && program->primaryKey().type == DatabaseObjectType::Package)
+                openPackages.append(program->primaryKey());
+        }
+        const auto rows = ProgramDocumentWidget::savedBreakpoints(connectionId, openPackages);
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("包体断点列表"));
+        dialog.resize(560, 340);
+        auto* layout = new QVBoxLayout(&dialog);
+        if (rows.isEmpty()) layout->addWidget(new QLabel(QStringLiteral("当前连接没有包体断点。"), &dialog));
+        auto* table = new QTableWidget(rows.size(), 3, &dialog);
+        table->setHorizontalHeaderLabels({QStringLiteral("包体"), QStringLiteral("行号"), QStringLiteral("状态")});
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        for (int i = 0; i < rows.size(); ++i) {
+            const auto& row = rows.at(i);
+            table->setItem(i, 0, new QTableWidgetItem(row.package.name.isEmpty()
+                ? QStringLiteral("旧断点，打开所属包后可识别")
+                : QStringLiteral("%1.%2").arg(row.package.schema, row.package.name)));
+            table->setItem(i, 1, new QTableWidgetItem(QString::number(row.line)));
+            table->setItem(i, 2, new QTableWidgetItem(row.enabled ? QStringLiteral("已启用") : QStringLiteral("已停用")));
+        }
+        layout->addWidget(table);
+        auto* close = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+        connect(close, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(close);
+        connect(table, &QTableWidget::cellDoubleClicked, &dialog, [&, this](int index, int) {
+            auto key = rows.at(index).package;
+            if (key.name.isEmpty()) return;
+            key.type = DatabaseObjectType::PackageBody;
+            if (!findProgram(key) && key.connectionId == metadataProfile_.id) openProgram(key);
+            if (auto* program = findProgram(key)) {
+                dialog.accept();
+                documentTabs_->setCurrentWidget(program);
+                program->navigateToLocation(key, rows.at(index).line, 1);
+            }
+        });
+        dialog.exec();
+    });
 
     auto* viewMenu = menuBar()->addMenu(QStringLiteral("视图(&V)"));
     viewMenu->addSection(QStringLiteral("导航面板"));
@@ -3994,6 +4132,8 @@ void MainWindow::createActionsAndMenus() {
     });
 
     auto* toolsMenu = menuBar()->addMenu(QStringLiteral("工具(&T)"));
+    executePlanAction_->setObjectName(QStringLiteral("executePlan"));
+    toolsMenu->addAction(executePlanAction_);
     toolsMenu->setObjectName(QStringLiteral("toolsMenu"));
     auto* backupAction = toolsMenu->addAction(QStringLiteral("包体备份与恢复"));
     backupAction->setObjectName(QStringLiteral("packageBodyBackupsAction"));
@@ -4145,7 +4285,7 @@ void MainWindow::createActionsAndMenus() {
     const QList<QPair<QString, QString>> helpLinks{
         {QStringLiteral("达梦帮助手册"), QStringLiteral("https://eco.dameng.com/document/dm/zh-cn/start/index.html")},
         {QStringLiteral("SqlLark 地址"), QStringLiteral("https://www.sqlark.com/")},
-        {QStringLiteral("DM 管理工具下载"), QStringLiteral("https://www.dameng.com/download/index.html")}};
+        {QStringLiteral("DM 管理工具下载"), QStringLiteral("https://eco.dameng.com/download/")}};
     for (const auto& [label, address] : helpLinks) {
         QAction* action = helpMenu->addAction(label);
         action->setStatusTip(QStringLiteral("使用默认浏览器打开：%1").arg(address));
@@ -4288,7 +4428,6 @@ void MainWindow::createToolBars() {
     registerAction(stopAction_, QStringLiteral("stop"), 3);
     registerAction(commitAction_, QStringLiteral("commit"), 4);
     registerAction(rollbackAction_, QStringLiteral("rollback"), 4);
-    registerAction(executePlanAction_, QStringLiteral("executePlan"), 5);
     registerAction(formatAction_, QStringLiteral("format"), 5);
 
     // Keep action labels and shortcuts while using an icon-only execution button.
@@ -4362,10 +4501,13 @@ void MainWindow::rebuildPrimaryToolBar() {
 }
 
 void MainWindow::createStatusBar() {
-    defaultConnectionState_ = new QLabel(QStringLiteral("对象连接：未连接"), this);
+    defaultConnectionState_ = new SingleLineStatusLabel(this);
+    defaultConnectionState_->setMinimumWidth(fontMetrics().horizontalAdvance(QStringLiteral("主连接：未连接")) + 18);
+    defaultConnectionState_->setMaximumWidth(280);
     defaultConnectionState_->setObjectName(QStringLiteral("defaultConnectionState"));
     defaultConnectionState_->setAccessibleName(QStringLiteral("对象浏览连接：未连接"));
-    connectionState_ = new QLabel(QStringLiteral("当前窗口：无"), this);
+    connectionState_ = new SingleLineStatusLabel(this);
+    connectionState_->setText(QStringLiteral("当前窗口：无"));
     connectionState_->setObjectName(QStringLiteral("connectionState"));
     connectionState_->setAccessibleName(QStringLiteral("当前窗口会话：无"));
     connectionState_->setMinimumWidth(0);
@@ -4424,7 +4566,7 @@ void MainWindow::createStatusBar() {
     commandPublishTimingState_->hide();
     statusBar()->addPermanentWidget(commandPublishTimingState_);
     statusBar()->addPermanentWidget(cursorState_);
-    statusBar()->addPermanentWidget(defaultConnectionState_);
+    statusBar()->addPermanentWidget(defaultConnectionState_, 1);
     updateObjectConnectionStatus();
 }
 
@@ -4608,8 +4750,10 @@ CommandDocumentWidget* MainWindow::addCommandDocument(bool connectToActiveProfil
                     return;
                 }
             }
-            CommandDocumentWidget* opened = addCommandDocument();
+            // Start the local read before connecting marks the new tab busy.
+            CommandDocumentWidget* opened = addCommandDocument(false);
             opened->openScriptFile(path, line);
+            if (!metadataProfile_.id.isEmpty()) connectCommandToProfile(opened, metadataProfile_);
         });
     connect(document, &CommandDocumentWidget::objectDrillRequested, this,
         [this, document](ObjectKey context, QStringList parts) {
@@ -4822,84 +4966,26 @@ void MainWindow::connectDocumentToActiveProfile(SqlDocumentWidget* document) {
 
 void MainWindow::connectDocumentToProfile(SqlDocumentWidget* document,
     const ConnectionProfile& profile, bool protectExistingSession) {
-    if (document == nullptr || profile.id.isEmpty() || profile.name.isEmpty()) {
-        if (document != nullptr) {
-            document->setConnectionPending(ConnectionProfile{},
-                QStringLiteral("等待连接：未设置活动连接"));
-        }
+    if (document && document->isBusy()) {
+        QMessageBox::information(this, QStringLiteral("无法切换连接"),
+            QStringLiteral("当前 SQL Window 仍有任务运行。请先停止任务并等待结束。"));
         return;
     }
-    const QByteArray sessionPassword = sessionCredentials_.value(profile.id);
-    if (!sessionPassword.isEmpty()) {
-        document->setConnectionPending(profile, QStringLiteral("正在恢复当前会话凭据"));
-        if (protectExistingSession) {
-            document->requestConnectionSwitch(profile, sessionPassword);
-        } else {
-            document->connectDatabase(profile, sessionPassword);
-        }
-        return;
-    }
-    CredentialStore& store = CredentialStore::systemStore();
-    QString unavailableReason;
-    if (!store.isAvailable(&unavailableReason)) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(unavailableReason));
-        return;
-    }
-
-    const QPointer<SqlDocumentWidget> guardedDocument(document);
-    document->setConnectionPending(profile, QStringLiteral("正在读取本机凭据"));
-    CredentialResult result = store.read(profile.id);
-    if (guardedDocument.isNull()
-        || guardedDocument->connectionProfileId() != profile.id) {
-        result.password.fill('\0');
-        return;
-    }
-    if (!result.succeeded()) {
-        guardedDocument->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(result.message));
-        return;
-    }
-    if (protectExistingSession) {
-        guardedDocument->requestConnectionSwitch(profile, std::move(result.password));
-    } else {
-        guardedDocument->connectDatabase(profile, std::move(result.password));
-    }
+    connectDocumentWithCredentials(document, profile, sessionCredentials_.value(profile.id),
+        CredentialStore::systemStore(), false,
+        [profile, protectExistingSession](SqlDocumentWidget* target, QByteArray password) {
+            if (protectExistingSession) target->requestConnectionSwitch(profile, std::move(password));
+            else target->connectDatabase(profile, std::move(password));
+        });
 }
 
 void MainWindow::connectCommandToProfile(CommandDocumentWidget* document,
     const ConnectionProfile& profile) {
-    if (document == nullptr || profile.id.isEmpty() || profile.name.isEmpty()) {
-        if (document != nullptr) {
-            document->setConnectionPending({}, QStringLiteral("等待连接：未设置活动连接"));
-        }
-        return;
-    }
-    const QByteArray sessionPassword = sessionCredentials_.value(profile.id);
-    if (!sessionPassword.isEmpty()) {
-        document->setConnectionPending(profile, QStringLiteral("正在恢复当前会话凭据"));
-        document->connectDatabase(profile, sessionPassword);
-        return;
-    }
-    CredentialStore& store = CredentialStore::systemStore();
-    QString unavailableReason;
-    if (!store.isAvailable(&unavailableReason)) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(unavailableReason));
-        return;
-    }
-    const QPointer<CommandDocumentWidget> guard(document);
-    document->setConnectionPending(profile, QStringLiteral("正在读取本机凭据"));
-    CredentialResult result = store.read(profile.id);
-    if (guard.isNull() || guard->connectionProfileId() != profile.id) {
-        result.password.fill('\0');
-        return;
-    }
-    if (!result.succeeded()) {
-        guard->setConnectionPending(profile, QStringLiteral("等待连接：%1").arg(result.message));
-        return;
-    }
-    guard->connectDatabase(profile, std::move(result.password));
+    connectDocumentWithCredentials(document, profile, sessionCredentials_.value(profile.id),
+        CredentialStore::systemStore(), false,
+        [profile](CommandDocumentWidget* target, QByteArray password) {
+            target->connectDatabase(profile, std::move(password));
+        });
 }
 
 void MainWindow::scheduleCommandReconnect(CommandDocumentWidget* document) {
@@ -4956,161 +5042,38 @@ void MainWindow::scheduleCommandReconnect(CommandDocumentWidget* document) {
 
 void MainWindow::connectDbaToProfile(DbaDocumentWidget* document,
     const ConnectionProfile& profile) {
-    if (document == nullptr || profile.id.isEmpty() || profile.name.isEmpty()) {
-        if (document != nullptr) {
-            document->setConnectionPending({}, QStringLiteral("等待连接：未设置应用主连接"));
-        }
-        return;
-    }
-    const QByteArray sessionPassword = sessionCredentials_.value(profile.id);
-    if (!sessionPassword.isEmpty()) {
-        document->setConnectionPending(profile, QStringLiteral("正在恢复当前会话凭据"));
-        document->connectDatabase(profile, sessionPassword);
-        return;
-    }
-    if (!profile.hasStoredCredential) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：应用主连接未保存密码"));
-        return;
-    }
-    CredentialStore& store = CredentialStore::systemStore();
-    QString unavailableReason;
-    if (!store.isAvailable(&unavailableReason)) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(unavailableReason));
-        return;
-    }
-    const QPointer<DbaDocumentWidget> guard(document);
-    document->setConnectionPending(profile, QStringLiteral("正在读取本机凭据"));
-    CredentialResult result = store.read(profile.id);
-    if (guard.isNull() || guard->connectionProfileId() != profile.id) {
-        result.password.fill('\0');
-        return;
-    }
-    if (!result.succeeded()) {
-        guard->setConnectionPending(profile, QStringLiteral("等待连接：%1").arg(result.message));
-        return;
-    }
-    guard->connectDatabase(profile, std::move(result.password));
+    connectDocumentWithCredentials(document, profile, sessionCredentials_.value(profile.id),
+        CredentialStore::systemStore(), true,
+        [profile](DbaDocumentWidget* target, QByteArray password) {
+            target->connectDatabase(profile, std::move(password));
+        });
 }
 
-void MainWindow::connectRoleEditorToProfile(
-        RoleEditorDocumentWidget* document, const ConnectionProfile& profile) {
-    if (document == nullptr || profile.id.isEmpty() || profile.name.isEmpty()) {
-        if (document != nullptr) {
-            document->setConnectionPending({},
-                QStringLiteral("等待连接：未设置应用主连接"));
-        }
-        return;
-    }
-    const QByteArray sessionPassword = sessionCredentials_.value(profile.id);
-    if (!sessionPassword.isEmpty()) {
-        document->setConnectionPending(profile, QStringLiteral("正在恢复当前会话凭据"));
-        document->connectDatabase(profile, sessionPassword);
-        return;
-    }
-    if (!profile.hasStoredCredential) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：应用主连接未保存密码"));
-        return;
-    }
-    CredentialStore& store = CredentialStore::systemStore();
-    QString unavailableReason;
-    if (!store.isAvailable(&unavailableReason)) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(unavailableReason));
-        return;
-    }
-    const QPointer<RoleEditorDocumentWidget> guard(document);
-    document->setConnectionPending(profile, QStringLiteral("正在读取本机凭据"));
-    CredentialResult result = store.read(profile.id);
-    if (guard.isNull() || guard->connectionProfileId() != profile.id) {
-        result.password.fill('\0');
-        return;
-    }
-    if (!result.succeeded()) {
-        guard->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(result.message));
-        return;
-    }
-    guard->connectDatabase(profile, std::move(result.password));
+void MainWindow::connectRoleEditorToProfile(RoleEditorDocumentWidget* document,
+    const ConnectionProfile& profile) {
+    connectDocumentWithCredentials(document, profile, sessionCredentials_.value(profile.id),
+        CredentialStore::systemStore(), true,
+        [profile](RoleEditorDocumentWidget* target, QByteArray password) {
+            target->connectDatabase(profile, std::move(password));
+        });
 }
 
-void MainWindow::connectUserEditorToProfile(
-        UserEditorDocumentWidget* document, const ConnectionProfile& profile) {
-    if (document == nullptr || profile.id.isEmpty() || profile.name.isEmpty()) {
-        if (document != nullptr) document->setConnectionPending({},
-            QStringLiteral("等待连接：未设置应用主连接"));
-        return;
-    }
-    const QByteArray sessionPassword = sessionCredentials_.value(profile.id);
-    if (!sessionPassword.isEmpty()) {
-        document->setConnectionPending(profile, QStringLiteral("正在恢复当前会话凭据"));
-        document->connectDatabase(profile, sessionPassword);
-        return;
-    }
-    if (!profile.hasStoredCredential) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：应用主连接未保存密码"));
-        return;
-    }
-    CredentialStore& store = CredentialStore::systemStore();
-    QString unavailableReason;
-    if (!store.isAvailable(&unavailableReason)) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(unavailableReason));
-        return;
-    }
-    const QPointer<UserEditorDocumentWidget> guard(document);
-    document->setConnectionPending(profile, QStringLiteral("正在读取本机凭据"));
-    CredentialResult result = store.read(profile.id);
-    if (guard.isNull() || guard->connectionProfileId() != profile.id) {
-        result.password.fill('\0');
-        return;
-    }
-    if (!result.succeeded()) {
-        guard->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(result.message));
-        return;
-    }
-    guard->connectDatabase(profile, std::move(result.password));
+void MainWindow::connectUserEditorToProfile(UserEditorDocumentWidget* document,
+    const ConnectionProfile& profile) {
+    connectDocumentWithCredentials(document, profile, sessionCredentials_.value(profile.id),
+        CredentialStore::systemStore(), true,
+        [profile](UserEditorDocumentWidget* target, QByteArray password) {
+            target->connectDatabase(profile, std::move(password));
+        });
 }
 
-void MainWindow::connectTestWindowToProfile(
-    TestDocumentWidget* document, const ConnectionProfile& profile) {
-    if (document == nullptr || profile.id.isEmpty() || profile.name.isEmpty()) {
-        if (document != nullptr) {
-            document->setConnectionPending({}, QStringLiteral("等待连接：未设置应用主连接"));
-        }
-        return;
-    }
-    const QByteArray sessionPassword = sessionCredentials_.value(profile.id);
-    if (!sessionPassword.isEmpty()) {
-        document->setConnectionPending(profile, QStringLiteral("正在恢复当前会话凭据"));
-        document->connectDatabase(profile, sessionPassword);
-        return;
-    }
-    CredentialStore& store = CredentialStore::systemStore();
-    QString unavailableReason;
-    if (!store.isAvailable(&unavailableReason)) {
-        document->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(unavailableReason));
-        return;
-    }
-    const QPointer<TestDocumentWidget> guardedDocument(document);
-    document->setConnectionPending(profile, QStringLiteral("正在读取本机凭据"));
-    CredentialResult result = store.read(profile.id);
-    if (guardedDocument.isNull()
-            || guardedDocument->connectionProfileId() != profile.id) {
-        result.password.fill('\0');
-        return;
-    }
-    if (!result.succeeded()) {
-        guardedDocument->setConnectionPending(profile,
-            QStringLiteral("等待连接：%1").arg(result.message));
-        return;
-    }
-    guardedDocument->connectDatabase(profile, std::move(result.password));
+void MainWindow::connectTestWindowToProfile(TestDocumentWidget* document,
+    const ConnectionProfile& profile) {
+    connectDocumentWithCredentials(document, profile, sessionCredentials_.value(profile.id),
+        CredentialStore::systemStore(), false,
+        [profile](TestDocumentWidget* target, QByteArray password) {
+            target->connectDatabase(profile, std::move(password));
+        });
 }
 
 void MainWindow::startDmdbgForTestWindow(TestDocumentWidget* document) {
@@ -5394,7 +5357,7 @@ bool MainWindow::confirmTestOutcome(
             "请在重新连接后人工核对实际数据和业务结果。\n\n是否继续？")
             .arg(action),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("放弃本地会话"), QStringLiteral("保留当前窗口")) == QMessageBox::Yes;
+            QStringLiteral("继续"), QStringLiteral("取消")) == QMessageBox::Yes;
 }
 
 bool MainWindow::confirmTestSave(
@@ -5446,7 +5409,7 @@ bool MainWindow::confirmObjectDdl(const ObjectKey& key, const QString& action,
             key.schema, key.name, objectTypeLabel(key.type));
     if (MessagePrompt::show(QMessageBox::Critical, this, QStringLiteral("生产环境 DDL 确认"), details,
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("执行 DDL"), QStringLiteral("取消执行")) != QMessageBox::Yes) {
+            QStringLiteral("执行"), QStringLiteral("取消")) != QMessageBox::Yes) {
         return false;
     }
     for (int index = 0; index < documentTabs_->count(); ++index) {
@@ -5463,7 +5426,7 @@ bool MainWindow::confirmObjectDdl(const ObjectKey& key, const QString& action,
                                "编译可能使断点行号失效或终止调试，是否继续？")
                     .arg(key.schema, key.name),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("继续编译"), QStringLiteral("取消编译")) != QMessageBox::Yes) {
+            QStringLiteral("继续"), QStringLiteral("取消")) != QMessageBox::Yes) {
             return false;
         }
         break;
@@ -5884,7 +5847,7 @@ void MainWindow::openPrimaryToolBarSettingsDialog() {
 
     auto* buttons = new QDialogButtonBox(
         QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("保存工具栏配置"));
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("保存"));
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons);
@@ -5938,12 +5901,12 @@ void MainWindow::updateObjectConnectionStatus() {
     QString text;
     QString tooltip;
     if (!pendingMetadataProfile_.id.isEmpty()) {
-        text = QStringLiteral("对象连接：连接中");
+        text = QStringLiteral("主连接：正在连接 %1").arg(pendingMetadataProfile_.name);
         tooltip = QStringLiteral("正在建立对象浏览连接：%1｜用户：%2")
             .arg(pendingMetadataProfile_.name, pendingMetadataProfile_.user);
     } else if (!metadataProfile_.id.isEmpty()) {
-        text = metadataProbeWarning_.isEmpty() ? QStringLiteral("对象连接：已连接")
-            : QStringLiteral("对象连接：待复核");
+        text = metadataProbeWarning_.isEmpty() ? QStringLiteral("主连接：%1").arg(metadataProfile_.name)
+            : QStringLiteral("主连接：待复核 · %1").arg(metadataProfile_.name);
         tooltip = QStringLiteral("对象浏览已连接：%1｜用户：%2")
             .arg(metadataProfile_.name, metadataProfile_.user);
         if (!metadataProbeWarning_.isEmpty()) tooltip.append(QStringLiteral("｜") + metadataProbeWarning_);
@@ -5954,13 +5917,15 @@ void MainWindow::updateObjectConnectionStatus() {
     } else if (!failedMetadataProfileId_.isEmpty()) {
         const QString name = failedMetadataProfileName_.isEmpty()
             ? failedMetadataProfileId_ : failedMetadataProfileName_;
-        text = QStringLiteral("对象连接：已中断");
-        tooltip = QStringLiteral("对象浏览连接已中断：%1").arg(name);
+        text = (failedMetadataConnectionLost_ ? QStringLiteral("主连接：已中断 · %1")
+            : QStringLiteral("主连接：失败 · %1")).arg(name);
+        tooltip = (failedMetadataConnectionLost_ ? QStringLiteral("对象浏览连接已中断：%1")
+            : QStringLiteral("对象浏览连接失败：%1")).arg(name);
         if (!metadataHealthFailure_.isEmpty()) {
             tooltip.append(QStringLiteral("｜原因：%1").arg(metadataHealthFailure_));
         }
     } else {
-        text = QStringLiteral("对象连接：未连接");
+        text = QStringLiteral("主连接：未连接");
         tooltip = QStringLiteral("对象浏览尚未连接");
     }
 
@@ -5976,6 +5941,7 @@ void MainWindow::markMetadataConnectionLost(const SessionError& error, quint64 g
         ? QStringLiteral("连接健康检查失败。") : error.message;
     failedMetadataProfileId_ = failedProfile.id;
     failedMetadataProfileName_ = failedProfile.name;
+    failedMetadataConnectionLost_ = true;
     if (latestInvalidCompileActive_) {
         latestInvalidCompileActive_ = false;
         latestInvalidCompileStatus_ = QStringLiteral("编译已停止：对象连接已中断，结果需重新检查");
@@ -6018,6 +5984,7 @@ void MainWindow::disconnectApplicationProfile(const QString& profileId) {
     metadataService_->requestCancel();
     failedMetadataProfileId_.clear();
     failedMetadataProfileName_.clear();
+    failedMetadataConnectionLost_ = false;
     metadataHealthFailure_.clear();
     metadataLastHealthyAt_ = {};
     forgetSessionCredential(profileId);
@@ -6051,6 +6018,7 @@ void MainWindow::resetMetadataConnectionState() {
     pendingMetadataPassword_.fill('\0');
     pendingMetadataPassword_.clear();
     pendingObjectDrills_.clear();
+    deferredObjectDrill_.reset();
     objectTreeRenders_.clear();
     objectTreeLoadQueue_.clear();
     objectTreeQueuedLoadKeys_.clear();
@@ -6163,6 +6131,51 @@ bool MainWindow::selfTestApplicationDisconnect() {
             && document->connectionProfileId() == profile.id
             && document->editor()->toPlainText() == QStringLiteral("SELECT 1;"),
         "Disconnect menu lost scope, retained metadata/credentials, or modified the independent document");
+}
+
+bool MainWindow::selfTestApplicationConnectionSwitch() {
+    if (metadataService_ == nullptr) createMetadataService();
+    const auto check = [](bool passed, const char* condition) {
+        if (!passed) QTextStream(stderr) << "APPLICATION_CONNECTION_SWITCH: " << condition << '\n' << Qt::flush;
+        return passed;
+    };
+    ConnectionProfile original{QStringLiteral("Offline A"), QStringLiteral("192.0.2.10"),
+        5236, QStringLiteral("FIXTURE"), {}};
+    original.id = QStringLiteral("offline-switch-a");
+    auto target = original;
+    target.id = QStringLiteral("offline-switch-b"); target.name = QStringLiteral("Offline B");
+    metadataProfile_ = original; // UI fixtures only; no database login.
+    metadataGeneration_ = 11;
+    pendingMetadataProfile_ = target;
+    pendingMetadataGeneration_ = nextMetadataGeneration_ = 12;
+    auto* object = new QTreeWidgetItem(objectTree_, {QStringLiteral("Original object")});
+    auto* document = addSqlDocument(false);
+    document->setConnectionPending(original, QStringLiteral("Offline independent window"));
+    document->editor()->setPlainText(QStringLiteral("SELECT 'keep';"));
+    emit metadataService_->failed(
+        {QStringLiteral("Connection"), -70028, QStringLiteral("Offline target login failed"), {}}, 12);
+    // Supersede the deferred failure dialog before processing queued UI events.
+    ++nextMetadataGeneration_;
+    metadataHealthCheckTimer_->stop();
+    if (!check(metadataProfile_.id == original.id && metadataGeneration_ == 11
+            && pendingMetadataProfile_.id.isEmpty() && pendingMetadataGeneration_ == 0
+            && failedMetadataProfileId_ == target.id && !failedMetadataConnectionLost_,
+            "A failed target replaced or disconnected the original application connection")) return false;
+    if (!check(objectTree_->indexOfTopLevelItem(object) >= 0
+            && document->connectionProfileId() == original.id
+            && document->editor()->toPlainText() == QStringLiteral("SELECT 'keep';"),
+            "A failed target cleared the original objects or independent window")) return false;
+    emit metadataService_->failed(
+        {QStringLiteral("Connection"), -70028, QStringLiteral("Stale failure"), {}}, 12);
+    if (!check(metadataProfile_.id == original.id && metadataHealthFailure_ != QStringLiteral("Stale failure"),
+            "A stale attempt changed the current connection status")) return false;
+    markMetadataConnectionLost(
+        {QStringLiteral("Connection"), -70025, QStringLiteral("Offline original connection lost"), {}}, 11);
+    if (!check(metadataProfile_.id.isEmpty() && failedMetadataProfileId_ == original.id
+            && failedMetadataConnectionLost_ && document->connectionProfileId() == original.id,
+            "Actual connection loss was confused with target failure or affected an independent window")) return false;
+    QTextStream(stdout) << "APPLICATION_CONNECTION_SWITCH=PASS\n" << Qt::flush;
+    return true;
 }
 
 bool MainWindow::selfTestApplicationRoleSwitch() {
@@ -6281,14 +6294,23 @@ bool MainWindow::selfTestSettingsLayout(const QString& scenario) {
     const QStringList supported{QStringLiteral("light"), QStringLiteral("dark"),
         QStringLiteral("large-light"), QStringLiteral("large-dark")};
     if (!supported.contains(scenario)) return false;
+    const auto trace = [&scenario](const QString& phase) {
+        QTextStream(stderr) << "settings layout " << scenario << ": " << phase << Qt::endl;
+    };
+    trace(QStringLiteral("applying theme"));
     const QString originalStyle = qApp->styleSheet();
     Theme::apply(*qApp, scenario.endsWith(QStringLiteral("dark")) ? ThemeMode::Dark : ThemeMode::Light);
     if (scenario.startsWith(QStringLiteral("large")))
         qApp->setStyleSheet(qApp->styleSheet() + QStringLiteral("\nQDialog#settingsDialog QWidget { font-size: 20px; }"));
     bool passed = false;
-    QTimer::singleShot(0, this, [&]() {
-        auto* dialog = findChild<QDialog*>(QStringLiteral("settingsDialog"));
-        if (!dialog) return;
+    const int initialLoopLevel = QThread::currentThread()->loopLevel();
+    QTimer inspect;
+    connect(&inspect, &QTimer::timeout, &inspect, [&]() {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (QThread::currentThread()->loopLevel() <= initialLoopLevel || !dialog
+                || dialog->parentWidget() != this || dialog->objectName() != QStringLiteral("settingsDialog")
+                || !dialog->isVisible()) return;
+        inspect.stop();
         const auto check = [&](bool value, const QString& condition) {
             if (!value) QTextStream(stderr) << "settings layout " << scenario << ": " << condition << '\n';
             return value;
@@ -6305,6 +6327,7 @@ bool MainWindow::selfTestSettingsLayout(const QString& scenario) {
                    QStringLiteral("missing categories, sound controls or footer"))) { dialog->reject(); return; }
         passed = true;
         for (const QSize size : {QSize(680, 460), QSize(900, 700)}) {
+            trace(QStringLiteral("checking %1x%2").arg(size.width()).arg(size.height()));
             dialog->resize(size);
             qApp->processEvents();
             for (int page = 0; page < tabs->count(); ++page) {
@@ -6328,7 +6351,8 @@ bool MainWindow::selfTestSettingsLayout(const QString& scenario) {
                                      CompletionSounds::Event::Compile, CompletionSounds::Event::Test}) {
                 const QString key = CompletionSounds::eventKey(event);
                 for (const QString& suffix : {QStringLiteral("CompletionSoundEnabled"), QStringLiteral("CompletionSound"),
-                                              QStringLiteral("CompletionSoundSeconds"), QStringLiteral("CompletionSoundPreview")}) {
+                                              QStringLiteral("CompletionSoundSeconds"), QStringLiteral("CompletionSoundVolume"),
+                                              QStringLiteral("CompletionSoundPreview")}) {
                     auto* control = group->findChild<QWidget*>(key + suffix);
                     if (!control && event == CompletionSounds::Event::Command && suffix.endsWith(QStringLiteral("Seconds"))) continue;
                     if (!check(control != nullptr, key + suffix + QStringLiteral(" is missing"))) { passed = false; continue; }
@@ -6361,7 +6385,10 @@ bool MainWindow::selfTestSettingsLayout(const QString& scenario) {
         }
         dialog->reject();
     });
+    trace(QStringLiteral("opening dialog"));
+    inspect.start(10);
     openSettingsDialog();
+    trace(QStringLiteral("dialog returned"));
     qApp->setStyleSheet(originalStyle);
     Theme::apply(*qApp, themeMode_);
     return passed;
@@ -7049,6 +7076,7 @@ void MainWindow::openSettingsDialog() {
         QCheckBox* enabled;
         QComboBox* sound;
         QSpinBox* seconds;
+        QSpinBox* volume;
     };
     QVector<SoundControls> soundControls;
     auto* soundGroup = new QGroupBox(QStringLiteral("完成提示音"), soundPage);
@@ -7058,8 +7086,8 @@ void MainWindow::openSettingsDialog() {
     soundLayout->setObjectName(QStringLiteral("settingsCompletionSoundGrid"));
     soundLayout->setHorizontalSpacing(8); soundLayout->setVerticalSpacing(10);
     soundLayout->setColumnStretch(2, 1);
-    for (int column = 0; column < 3; ++column)
-        soundLayout->addWidget(new QLabel(QStringList{QStringLiteral("任务"), QStringLiteral("条件"), QStringLiteral("音效")}[column], soundGroup), 0, column);
+    for (int column = 0; column < 4; ++column)
+        soundLayout->addWidget(new QLabel(QStringList{QStringLiteral("任务"), QStringLiteral("条件"), QStringLiteral("音效"), QStringLiteral("音量")}[column], soundGroup), 0, column);
     soundGroupLayout->addLayout(soundLayout);
     const QVector<QPair<CompletionSounds::Event, QString>> soundEvents{
         {CompletionSounds::Event::Command, QStringLiteral("Command 发布")},
@@ -7100,15 +7128,24 @@ void MainWindow::openSettingsDialog() {
         preview->setObjectName(key + QStringLiteral("CompletionSoundPreview"));
         preview->setProperty("quietAction", true);
         preview->setAutoDefault(false);
-        connect(preview, &QPushButton::clicked, &dialog, [sound]() {
-            CompletionSounds::Player::instance().preview(sound->currentData().toString());
+        auto* volume = new QSpinBox(soundGroup);
+        volume->setObjectName(key + QStringLiteral("CompletionSoundVolume"));
+        volume->setRange(0, 100);
+        volume->setSuffix(QStringLiteral("%"));
+        volume->setValue(preferences.volumePercent);
+        volume->setAccessibleName(event.second + QStringLiteral("提示音音量"));
+        volume->setToolTip(QStringLiteral("0% 为静音，100% 为音效原始音量；不改变系统音量。"));
+        connect(preview, &QPushButton::clicked, &dialog, [sound, volume]() {
+            CompletionSounds::Player::instance().preview(sound->currentData().toString(), volume->value());
         });
         soundLayout->addWidget(sound, row, 2);
-        soundLayout->addWidget(preview, row, 3);
-        soundControls.append({event.first, enabled, sound, seconds});
+        soundLayout->addWidget(volume, row, 3);
+        soundLayout->addWidget(preview, row, 4);
+        soundControls.append({event.first, enabled, sound, seconds, volume});
     }
     auto* soundNote = new QLabel(QStringLiteral(
-        "每次完成只提示一次，取消不提示。查询按首批结果返回耗时判断，编译按整批耗时判断，Test Window 按单次执行耗时判断。"), soundGroup);
+        "每次完成只提示一次，取消不提示。音量独立设置，0% 为静音，试听使用当前音量；保存后应用于完成提示。"
+        "查询按首批结果返回耗时判断，编译按整批耗时判断，Test Window 按单次执行耗时判断。"), soundGroup);
     soundNote->setWordWrap(true);
     soundNote->setObjectName(QStringLiteral("settingsCompletionSoundNote"));
     soundGroupLayout->addWidget(soundNote);
@@ -7288,6 +7325,7 @@ void MainWindow::openSettingsDialog() {
                 control.enabled->setChecked(preferences.enabled);
                 control.sound->setCurrentIndex(control.sound->findData(preferences.sound));
                 if (control.seconds) control.seconds->setValue(preferences.thresholdSeconds);
+                control.volume->setValue(preferences.volumePercent);
             }
         }
         if (page == nullptr || page == executionPage) {
@@ -7419,7 +7457,7 @@ void MainWindow::openSettingsDialog() {
         for (const auto& control : soundControls) {
             completionSounds.insert(CompletionSounds::eventKey(control.event), CompletionSounds::toJson({
                 control.enabled->isChecked(), control.sound->currentData().toString(),
-                control.seconds ? control.seconds->value() : 0}));
+                control.seconds ? control.seconds->value() : 0, control.volume->value()}));
         }
         const QJsonObject object{{QStringLiteral("format.version"), 4},
             {QStringLiteral("commandReconnect"), CommandReconnectSettings::toJson({commandReconnect->isChecked(),
@@ -7510,7 +7548,7 @@ void MainWindow::openSettingsDialog() {
         }
         if (!soundPreferencesValid) {
             QMessageBox::critical(&dialog, QStringLiteral("导入失败"),
-                QStringLiteral("提示音设置无效，请检查开关、内置音效和 1～3600 秒的耗时条件。"));
+                QStringLiteral("提示音设置无效，请检查开关、内置音效、0～100% 的音量和 1～3600 秒的耗时条件。"));
             return;
         }
         const QJsonValue importedCompileMode = object.value(QStringLiteral("commandCompileMode"));
@@ -7666,6 +7704,7 @@ void MainWindow::openSettingsDialog() {
             control.enabled->setChecked(preferences.enabled);
             control.sound->setCurrentIndex(control.sound->findData(preferences.sound));
             if (control.seconds) control.seconds->setValue(preferences.thresholdSeconds);
+            control.volume->setValue(preferences.volumePercent);
         }
         commandReconnect->setChecked(importedReconnect.enabled);
         commandReconnectInterval->setCurrentIndex(commandReconnectInterval->findData(importedReconnect.intervalSeconds));
@@ -7854,7 +7893,7 @@ void MainWindow::openSettingsDialog() {
     QSettings settings;
     for (const auto& control : soundControls) CompletionSounds::save(control.event, {
         control.enabled->isChecked(), control.sound->currentData().toString(),
-        control.seconds ? control.seconds->value() : 0}, settings);
+        control.seconds ? control.seconds->value() : 0, control.volume->value()}, settings);
     settings.setValue(QStringLiteral("settings/theme"), theme->currentData());
     const bool resetOutputSplit = outputRatioDefaultsRequested
         || OutputSplitSettings::editorPercent() != outputEditorPercent->value();
@@ -8376,12 +8415,22 @@ void MainWindow::updateCursorStatus() {
         return;
     }
 
-    const QTextCursor cursor = editor->textCursor();
-    cursorState_->setText(QStringLiteral("行 %1，列 %2")
-                              .arg(cursor.blockNumber() + 1)
-                              .arg(cursor.positionInBlock() + 1));
-    cursorState_->setToolTip(QStringLiteral("当前编辑器光标位置"));
-    cursorState_->show();
+    const auto location = [editor]() -> QPair<int, int> {
+        if (const auto* sql = qobject_cast<const SqlEditor*>(editor))
+            return sql->cursorLineColumn();
+        const auto cursor = editor->textCursor();
+        return {cursor.blockNumber(), cursor.positionInBlock()};
+    }();
+    const QString text = QStringLiteral("行 %1，列 %2").arg(location.first + 1).arg(location.second + 1);
+    if (cursorState_->text() != text) {
+        cursorState_->setText(text);
+    }
+    if (cursorState_->toolTip().isEmpty()) {
+        cursorState_->setToolTip(QStringLiteral("当前编辑器光标位置"));
+    }
+    if (!cursorState_->isVisible()) {
+        cursorState_->show();
+    }
 }
 
 void MainWindow::queryApplicationSystemInfo(SystemInfoKind kind) {
@@ -8753,6 +8802,53 @@ void MainWindow::scheduleDocumentActionsUpdate() {
     });
 }
 
+void MainWindow::scheduleProgramEditorActions() {
+    if (programEditorActionTimer_ == nullptr) {
+        programEditorActionTimer_ = new QTimer(this);
+        programEditorActionTimer_->setSingleShot(true);
+        connect(programEditorActionTimer_, &QTimer::timeout, this, [this]() {
+            if (!qobject_cast<ProgramDocumentWidget*>(documentTabs_->currentWidget())) return;
+            updateCursorStatus();
+            const auto* editor = currentEditableSqlEditor(documentTabs_);
+            if ((editor && editor->isSelectingWithMouse())
+                    || QApplication::mouseButtons().testFlag(Qt::LeftButton)) {
+                // Defer menu comment/uncomment document scans until mouse drag completes.
+                programEditorActionTimer_->start(120);
+                return;
+            }
+            updateEditingActions();
+        });
+    }
+    const auto* editor = qobject_cast<const SqlEditor*>(sender());
+    const bool dragging = (editor && editor->isSelectingWithMouse())
+        || QApplication::mouseButtons().testFlag(Qt::LeftButton);
+    if (dragging) {
+        if (!programEditorActionTimer_->isActive()) {
+            programEditorActionTimer_->start(120);
+        }
+        return;
+    }
+    // Comment checks can walk source lines. Coalesce native caret changes during typing.
+    if (editor && editor->usesNativeEditor()) {
+        programEditorActionTimer_->start(120);
+    } else if (!programEditorActionTimer_->isActive() || programEditorActionTimer_->interval() > 0) {
+        programEditorActionTimer_->start(0);
+    }
+}
+
+void MainWindow::updateEditingActions(bool inspectBlockComment) {
+    SqlEditor* editor = currentEditableSqlEditor(documentTabs_);
+    undoAction_->setEnabled(editor && editor->canUndoText());
+    redoAction_->setEnabled(editor && editor->canRedoText());
+    snippetMenu_->setEnabled(editor != nullptr);
+    commentSelectionAction_->setEnabled(editor && editor->canCommentSelection());
+    // A native document may still be styling a far-away caret line. Only inspect
+    // the full block for an explicit menu opening or inside the action itself.
+    uncommentSelectionAction_->setEnabled(editor
+        && (editor->usesNativeEditor() && !inspectBlockComment
+            ? editor->textLength() > 0 : editor->canUncommentSelection()));
+}
+
 void MainWindow::updateDocumentActions() {
     updateDatabaseObjectActions();
     SqlDocumentWidget* document = currentDocument();
@@ -8786,16 +8882,13 @@ void MainWindow::updateDocumentActions() {
     saveAsAction_->setEnabled(hasDocument || test != nullptr || (command && !command->isBusy())
         || qobject_cast<ProgramDocumentWidget*>(documentTabs_->currentWidget()) != nullptr
         || view != nullptr);
-    SqlEditor* editableSqlEditor = currentEditableSqlEditor(documentTabs_);
-    undoAction_->setEnabled(editableSqlEditor != nullptr && editableSqlEditor->document()->isUndoAvailable());
-    redoAction_->setEnabled(editableSqlEditor != nullptr && editableSqlEditor->document()->isRedoAvailable());
-    snippetMenu_->setEnabled(editableSqlEditor != nullptr);
-    commentSelectionAction_->setEnabled(
-        editableSqlEditor != nullptr && editableSqlEditor->canCommentSelection());
-    uncommentSelectionAction_->setEnabled(
-        editableSqlEditor != nullptr && editableSqlEditor->canUncommentSelection());
+    updateEditingActions();
     const bool searchable = currentSearchTarget() != nullptr;
-    findReplaceAction_->setEnabled(searchable);
+    QWidget* searchPage = documentTabs_ == nullptr ? nullptr : documentTabs_->currentWidget();
+    auto* currentJsonEditor = searchPage == nullptr
+        ? nullptr : searchPage->findChild<JsonDocumentEditor*>();
+    findReplaceAction_->setEnabled(searchable
+        || (currentJsonEditor != nullptr && currentJsonEditor->isVisible()));
     editorReplaceAction_->setEnabled(searchable);
     resultReplaceAction_->setEnabled(hasDocument);
     executeAction_->setEnabled(
@@ -9505,7 +9598,7 @@ void MainWindow::clearNavigationGroup(const QString& group) {
             QStringLiteral("将“%1”中的全部连接移动到“未分组”？\n不会删除连接或关闭现有 Session。")
                 .arg(group), QMessageBox::Yes | QMessageBox::Cancel,
             QMessageBox::Cancel,
-            QStringLiteral("移至未分组"), QStringLiteral("保留分组")) != QMessageBox::Yes) {
+            QStringLiteral("移至未分组"), QStringLiteral("取消")) != QMessageBox::Yes) {
         return;
     }
     ConnectionStore store;
@@ -9610,7 +9703,8 @@ void MainWindow::refreshConnectionNavigation() {
                 statusText = QStringLiteral("连接中");
                 break;
             case NavigationConnectionStatus::Failed:
-                statusText = QStringLiteral("连接已中断");
+                statusText = failedMetadataConnectionLost_ ? QStringLiteral("连接已中断")
+                    : QStringLiteral("连接失败");
                 break;
             case NavigationConnectionStatus::Disconnected:
                 statusText = QStringLiteral("未连接");
@@ -9661,7 +9755,8 @@ void MainWindow::refreshConnectionNavigation() {
             } else if (profile.id == failedMetadataProfileId_) {
                 healthText = QStringLiteral("｜原因：%1")
                     .arg(metadataHealthFailure_.isEmpty()
-                        ? QStringLiteral("对象连接已中断") : metadataHealthFailure_);
+                        ? (failedMetadataConnectionLost_ ? QStringLiteral("对象连接已中断")
+                            : QStringLiteral("对象连接失败")) : metadataHealthFailure_);
             }
             item->setToolTip(0, QStringLiteral("%1｜%2@%3%4｜%5｜%6%7")
                 .arg(statusText, profile.user, endpointText,
@@ -9797,31 +9892,16 @@ void MainWindow::bindDocumentConnectionSelector(
         [selector]() { selector->showMenu(); });
     connect(menu, &QMenu::aboutToShow, this,
         [this, document, menu]() {
-            refreshConnectionNavigation();
+            if (navigationProfiles_.isEmpty()) refreshConnectionNavigation();
             populateDocumentConnectionMenu(document, menu);
         });
 }
 
 void MainWindow::populateDocumentConnectionMenu(QWidget* document, QMenu* menu) {
     if (document == nullptr || menu == nullptr) return;
-    menu->clear();
     const QString currentId = documentConnectionProfileId(document);
-    int availableCount = 0;
-    for (const ConnectionProfile& profile : std::as_const(navigationProfiles_)) {
-        if (profile.effectiveEndpoints().isEmpty()) continue;
-        QAction* action = menu->addAction(QStringLiteral("%1 [%2]")
-            .arg(profile.name, connectionEnvironmentLabel(profile.environment)));
-        ++availableCount;
-        action->setCheckable(true);
-        action->setChecked(profile.id == currentId);
-        action->setToolTip(QStringLiteral("%1@%2｜%3")
-            .arg(profile.user, profile.effectiveEndpoints().isEmpty()
-                ? QStringLiteral("无可用端点")
-                : profile.effectiveEndpoints().constFirst().key(),
-                profile.hasStoredCredential
-                    ? QStringLiteral("密码已安全保存")
-                    : QStringLiteral("需输入密码")));
-        connect(action, &QAction::triggered, this, [this, document, profile]() {
+    ConnectionSelectorMenu::populate(menu, navigationProfiles_, currentId,
+        [this, document](const ConnectionProfile& profile) {
             if (documentTabs_->indexOf(document) < 0) return;
             documentTabs_->setCurrentWidget(document);
             if (profile.hasStoredCredential) {
@@ -9830,11 +9910,6 @@ void MainWindow::populateDocumentConnectionMenu(QWidget* document, QMenu* menu) 
                 openConnectionDialog(profile.id);
             }
         });
-    }
-    if (availableCount == 0) {
-        QAction* empty = menu->addAction(QStringLiteral("没有可用连接"));
-        empty->setEnabled(false);
-    }
 }
 
 void MainWindow::setSelectedNavigationAsDefault() {
@@ -10043,7 +10118,12 @@ void MainWindow::showApplicationConnectionFailure(
     const QString profileName = profile == navigationProfiles_.cend()
         ? profileId : profile->name;
 
-    ConnectionFailureDialog dialog(profileName, error.message, error.recovery, this);
+    QString recovery = error.recovery;
+    if (!metadataProfile_.id.isEmpty() && metadataProfile_.id != profileId) {
+        recovery += QStringLiteral("\n切换未完成，原应用连接“%1”保留；已打开窗口的独立连接保留。")
+            .arg(metadataProfile_.name);
+    }
+    ConnectionFailureDialog dialog(profileName, error.message, recovery, this);
 
     if (dialog.exec() == QDialog::Accepted) {
         openApplicationConnectionDialog(profileId);
@@ -11613,19 +11693,18 @@ bool MainWindow::selfTestDatabaseObjectMenus(const QString& scenario) {
             program->navigateToLocation(bodyKey, 3, 4);
             program->applySource({specificationKey, QStringLiteral("PACKAGE NAV AS\nPROCEDURE P;\nEND;"), false});
             program->applySource({bodyKey, QStringLiteral("PACKAGE BODY NAV AS\n-- line two\nPROCEDURE P IS BEGIN NULL; END;\nEND;"), false});
-            check(program->currentKey() == bodyKey && body->textCursor().blockNumber() == 2
-                    && body->textCursor().positionInBlock() == 3,
+            check(program->currentKey() == bodyKey && body->lineColumnAt(body->cursorOffset()) == qMakePair(2, 3),
                 "BODY_LOCATION_FOLLOWS_ASYNCHRONOUS_SOURCE_LOADING");
             body->insertPlainText(QStringLiteral("LOCAL"));
             const QString editedSource = body->toPlainText();
-            const int bodyPosition = body->textCursor().position();
+            const int bodyPosition = body->cursorOffset();
             openProgram(specificationKey);
             check(findProgram(specificationKey) == program && program->currentKey() == specificationKey
                     && documentTabs_->count() == before + 1,
                 "SPECIFICATION_REUSES_THE_COMBINED_PACKAGE_WINDOW");
             openProgram(bodyKey);
             check(program->currentKey() == bodyKey && body->toPlainText() == editedSource
-                    && body->textCursor().position() == bodyPosition && body->document()->isModified(),
+                    && body->cursorOffset() == bodyPosition && body->isTextModified(),
                 "REOPENING_BODY_PRESERVES_LOCAL_EDITS_AND_CURSOR");
         }
         if (program) {
@@ -11871,6 +11950,77 @@ bool MainWindow::selfTestPackageBodyDropConfirmation() {
 }
 
 bool MainWindow::selfTestObjectEditorDrop(const QString& scenario) {
+    if (scenario == QStringLiteral("program-typing")) {
+        const auto previousHandler = qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString& message) {
+            QTextStream(stderr) << message << '\n';
+        });
+        const auto restoreHandler = qScopeGuard([&] { qInstallMessageHandler(previousHandler); });
+        const ObjectKey spec{QStringLiteral("offline-typing"), QStringLiteral("APP"),
+            DatabaseObjectType::Package, QStringLiteral("TYPING_PROBE")};
+        auto body = spec;
+        body.type = DatabaseObjectType::PackageBody;
+        auto* program = new ProgramDocumentWidget(spec, documentTabs_);
+        documentTabs_->setCurrentIndex(documentTabs_->addTab(program, QStringLiteral("Typing probe")));
+        QString source = QStringLiteral("CREATE OR REPLACE PACKAGE BODY APP.TYPING_PROBE AS\n");
+        for (int i = 0; i < 18000; ++i)
+            source += QStringLiteral("  PROCEDURE P_%1 IS BEGIN NULL; END; -- 示例\n").arg(i);
+        source += QStringLiteral("END;\n/");
+        program->applySource({spec, QStringLiteral("PACKAGE TYPING_PROBE AS END;"), false});
+        program->applySource({body, source, false});
+        program->navigateToLocation(body, 12, 1);
+        show();
+        auto* editor = program->findChild<SqlEditor*>(QStringLiteral("programBodyEditor"));
+        if (!editor || !editor->usesNativeEditor()) return false;
+        const HWND viewport = reinterpret_cast<HWND>(editor->viewport()->winId());
+        const HWND control = FindWindowExW(viewport, nullptr, L"Scintilla", nullptr);
+        if (!control) return false;
+        const auto wait = [](int ms) {
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        const auto measure = [&](const char* mode, bool move, int pause, int count) {
+            QList<qint64> input, paint, wake;
+            const int initial = editor->textLength();
+            for (int i = 0; i < count; ++i) {
+                if (move) program->navigateToLocation(body, i % 2 ? 12 : 9000, 1);
+                if (pause) {
+                    QElapsedTimer deadline;
+                    deadline.start();
+                    wait(pause);
+                    wake.append(deadline.elapsed() - pause);
+                }
+                QElapsedTimer clock;
+                clock.start();
+                SendMessageW(control, WM_CHAR, L'x', 1);
+                input.append(clock.nsecsElapsed() / 1000);
+                UpdateWindow(control);
+                paint.append(clock.nsecsElapsed() / 1000);
+                QCoreApplication::processEvents();
+            }
+            std::sort(input.begin(), input.end());
+            std::sort(paint.begin(), paint.end());
+            QTextStream(stdout) << mode << " n=" << count << " input_p50_us=" << input[count / 2]
+                << " input_max_us=" << input.last() << " input_paint_p50_us=" << paint[count / 2]
+                << " input_paint_max_us=" << paint.last()
+                << " wake_delay_max_ms=" << (wake.isEmpty() ? 0 : *std::max_element(wake.cbegin(), wake.cend())) << '\n';
+            return editor->textLength() == initial + count;
+        };
+        wait(1800);
+        const bool directWrite = measure("directwrite_burst", false, 0, 40)
+            && measure("directwrite_after_idle", false, 850, 8)
+            && measure("directwrite_after_long_idle", false, 1800, 8)
+            && measure("directwrite_jump_then_type", true, 120, 12);
+        SendMessageW(control, SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DEFAULT, 0);
+        wait(1800);
+        const bool gdi = measure("gdi_burst", false, 0, 40)
+            && measure("gdi_after_idle", false, 850, 8)
+            && measure("gdi_after_long_idle", false, 1800, 8)
+            && measure("gdi_jump_then_type", true, 120, 12);
+        const bool result = directWrite && gdi;
+        delete program;
+        return result;
+    }
     const QStringList scenarios{QStringLiteral("package"), QStringLiteral("package-body"), QStringLiteral("view"),
         QStringLiteral("table"), QStringLiteral("other"), QStringLiteral("guards")};
     if (!scenarios.contains(scenario)) return false;
@@ -12353,8 +12503,8 @@ void MainWindow::openPackageBodyStorage(bool stashes) {
                 if (MessagePrompt::show(QMessageBox::Warning, dialog, exists ? QStringLiteral("确认发布并覆盖已有包体")
                         : QStringLiteral("确认在生产环境发布包体"), detail,
                         QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-                        exists ? QStringLiteral("发布并覆盖包体") : QStringLiteral("发布缺失包体"),
-                        QStringLiteral("取消发布")) != QMessageBox::Yes) {
+                        exists ? QStringLiteral("覆盖发布") : QStringLiteral("发布"),
+                        QStringLiteral("取消")) != QMessageBox::Yes) {
                     refuse(QStringLiteral("已取消发布，未执行 DDL。")); return;
                 }
             }
@@ -12699,19 +12849,15 @@ void MainWindow::openCursorObject() {
     if (document == nullptr) return;
     SqlEditor* editor = qobject_cast<SqlEditor*>(document->editor());
     if (editor == nullptr) return;
-    const QString text = editor->toPlainText();
-    int position = editor->textCursor().position();
-    if (position >= text.size() && !text.isEmpty()) position = text.size() - 1;
-    QStringList parts = SqlEditor::objectReferenceAt(text, position);
-    if (parts.isEmpty() && position > 0) {
-        parts = SqlEditor::objectReferenceAt(text, position - 1);
-    }
+    const QStringList parts = editor->objectReferenceAtPosition(-1, true, true);
     if (parts.isEmpty()) {
         showApplicationNotice(QStringLiteral("光标处没有对象名。"));
         return;
     }
     const QString reference = parts.join(QLatin1Char('.'));
-    if (parts.size() == 1) {
+    const QString documentConnectionId = document->connectionProfileId();
+    if (parts.size() == 1 && !documentConnectionId.isEmpty()
+            && documentConnectionId == metadataProfile_.id) {
         QTreeWidgetItem* loadedMatch = nullptr;
         QTreeWidgetItemIterator iterator(objectTree_);
         while (*iterator != nullptr) {
@@ -12741,18 +12887,73 @@ void MainWindow::openCursorObject() {
         }
     }
     showObjectBrowserActivity(QStringLiteral("对象未加载，正在查询：%1").arg(reference));
-    ObjectKey context{document->connectionProfileId(),
-        metadataProfile_.user.trimmed().toUpper(), DatabaseObjectType::Procedure, {}};
+    const QString schema = document->userDisplay().trimmed().isEmpty()
+        ? metadataProfile_.user.trimmed().toUpper()
+        : document->userDisplay().trimmed().toUpper();
+    ObjectKey context{documentConnectionId, schema, DatabaseObjectType::Procedure, {}};
     requestObjectDrill(document, std::move(context), parts);
 }
 
 void MainWindow::requestObjectDrill(
     QObject* source, ObjectKey context, QStringList parts) {
-    if (source == nullptr || metadataService_ == nullptr || parts.isEmpty()
-            || context.connectionId != metadataProfile_.id
-            || pendingMetadataProfile_.id == metadataProfile_.id) {
+    if (source == nullptr || metadataService_ == nullptr || parts.isEmpty()) {
         showApplicationNotice(QStringLiteral("当前连接不可用，无法穿透对象。"));
         return;
+    }
+    if (context.connectionId.isEmpty()) {
+        showApplicationNotice(QStringLiteral("当前窗口未关联数据库连接，无法穿透对象。"));
+        return;
+    }
+    const QString reference = parts.join(QLatin1Char('.'));
+    if (pendingMetadataProfile_.id == context.connectionId) {
+        deferredObjectDrill_ = DeferredObjectDrill{source, std::move(context), std::move(parts)};
+        showObjectBrowserActivity(QStringLiteral("正在建立对象连接，完成后穿透：%1").arg(reference));
+        return;
+    }
+    if (!pendingMetadataProfile_.id.isEmpty()) {
+        showApplicationNotice(QStringLiteral("正在切换对象连接，请稍后重试穿透对象。"));
+        return;
+    }
+    if (context.connectionId != metadataProfile_.id) {
+        auto findProfile = [&](const QVector<ConnectionProfile>& list) -> std::optional<ConnectionProfile> {
+            const auto it = std::find_if(list.cbegin(), list.cend(),
+                [&](const ConnectionProfile& item) { return item.id == context.connectionId; });
+            return it == list.cend() ? std::nullopt : std::optional<ConnectionProfile>(*it);
+        };
+        std::optional<ConnectionProfile> target = findProfile(navigationProfiles_);
+        if (!target.has_value()) {
+            target = findProfile(ConnectionStore().load());
+        }
+        if (target.has_value()) {
+            QByteArray password = sessionCredentials_.value(target->id);
+            if (password.isEmpty() && target->hasStoredCredential) {
+                CredentialStore& store = CredentialStore::systemStore();
+                QString unavailable;
+                if (store.isAvailable(&unavailable)) {
+                    auto result = store.read(target->id);
+                    if (result.succeeded()) {
+                        password = std::move(result.password);
+                    }
+                }
+            }
+            if (!password.isEmpty()) {
+                deferredObjectDrill_ = DeferredObjectDrill{source, std::move(context), std::move(parts)};
+                showObjectBrowserActivity(QStringLiteral("正在自动建立对象连接（%1），完成后穿透：%2")
+                    .arg(target->name, reference));
+                startMetadataConnection(*target, password);
+                password.fill('\0');
+                password.clear();
+                return;
+            }
+            showApplicationNotice(QStringLiteral("对象连接未建立（%1），请先连接该数据库后再穿透对象。")
+                .arg(target->name));
+            return;
+        }
+        showApplicationNotice(QStringLiteral("当前连接不可用，无法穿透对象。"));
+        return;
+    }
+    if (context.schema.trimmed().isEmpty()) {
+        context.schema = metadataProfile_.user.trimmed().toUpper();
     }
     const quint64 requestId = nextObjectDrillRequest_++;
     pendingObjectDrills_.insert(requestId, source);
@@ -13005,7 +13206,7 @@ void MainWindow::openObjectDetails(const ObjectKey& key) {
                     .arg(plan.key.schema, plan.key.name).arg(plan.steps.size());
                 if (MessagePrompt::show(QMessageBox::Critical, this, QStringLiteral("高风险对象变更二次确认"),
                         warning, QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("执行对象变更"), QStringLiteral("取消变更"))
+            QStringLiteral("执行"), QStringLiteral("取消"))
                         != QMessageBox::Yes) {
                     return;
                 }
@@ -13247,18 +13448,34 @@ void MainWindow::openProgram(const ObjectKey& key, bool newObject) {
         primaryKey.type = DatabaseObjectType::Package;
     auto* program = new ProgramDocumentWidget(primaryKey, documentTabs_);
     program->navigateToLocation(key, 0, 0);
-    connect(program, &ProgramDocumentWidget::statusChanged,
-        this, &MainWindow::updateDocumentActions);
     program->setCompletionWords(completionWords_);
+    program->setProperty(kExecutionTabIndicatorProperty, true);
     const int index = documentTabs_->addTab(program, program->displayName());
+    program->setProperty(kIdleTabIconProperty, QVariant::fromValue(documentTabs_->tabIcon(index)));
     documentTabs_->setCurrentIndex(index);
-    connect(program, &ProgramDocumentWidget::titleChanged, this, [this, program]() {
+    const auto updateTab = [this, program]() {
         const int tab = documentTabs_->indexOf(program);
-        if (tab >= 0) {
-            documentTabs_->setTabText(tab, program->displayName());
-            syncWindowBrowser();
+        if (tab < 0) return;
+        const QString name = program->displayName();
+        const QString status = program->activityDisplay();
+        const QString label = program->tabTitle();
+        const QString tooltip = name + QStringLiteral("｜") + status;
+        if (documentTabs_->tabText(tab) != label) documentTabs_->setTabText(tab, label);
+        documentTabs_->setTabToolTip(tab, tooltip);
+        if (windowList_ && tab < windowList_->count()) {
+            auto* item = windowList_->item(tab);
+            item->setText(label);
+            item->setToolTip(tooltip);
+            item->setData(Qt::AccessibleTextRole, label);
         }
+    };
+    connect(program, &ProgramDocumentWidget::titleChanged, this, updateTab);
+    connect(program, &ProgramDocumentWidget::statusChanged, this, [this, program, updateTab]() {
+        updateTab();
+        if (documentTabs_->currentWidget() == program) updateDocumentActions();
+        else refreshExecutionTabIndicators();
     });
+    updateTab();
     connect(program, &ProgramDocumentWidget::compileRequested, this,
         [this, program](ProgramCompileRequest request) {
             QString blockedReason;
@@ -13275,11 +13492,13 @@ void MainWindow::openProgram(const ObjectKey& key, bool newObject) {
             const QString target = QStringLiteral("%1.%2（%3）")
                 .arg(request.key.schema, request.key.name,
                     sourceTypeName(request.key.type));
-            showObjectBrowserActivity(QStringLiteral("正在编译：%1").arg(target));
+            showObjectBrowserActivity(QStringLiteral("正在检查阻塞会话并编译：%1").arg(target));
             const quint64 generation = metadataGeneration_;
+            const quint64 precheckId = nextCompilePrecheckRequest_++;
+            pendingCompilePrechecks_.insert(precheckId, program);
             QMetaObject::invokeMethod(metadataService_,
-                [this, request = std::move(request), generation]() mutable {
-                    metadataService_->compileProgram(std::move(request), generation);
+                [this, request = std::move(request), precheckId, generation]() mutable {
+                    metadataService_->checkCompileBlockers(std::move(request), precheckId, generation);
                 }, Qt::QueuedConnection);
         });
     connect(program, &ProgramDocumentWidget::reloadRequested, this,
@@ -13326,23 +13545,27 @@ void MainWindow::openProgram(const ObjectKey& key, bool newObject) {
         syncWindowBrowser();
         return;
     }
-    program->setLoading(primaryKey);
     const quint64 generation = metadataGeneration_;
-    QMetaObject::invokeMethod(metadataService_, [this, primaryKey, generation]() {
-        metadataService_->loadProgramSource(primaryKey, generation);
-        if (primaryKey.type != DatabaseObjectType::Package)
-            metadataService_->loadDependencies(primaryKey, generation);
-        if (primaryKey.type == DatabaseObjectType::View) {
-            metadataService_->loadColumns(primaryKey, generation);
-        }
-    }, Qt::QueuedConnection);
     if (primaryKey.type == DatabaseObjectType::Package) {
         ObjectKey body = primaryKey;
         body.type = DatabaseObjectType::PackageBody;
-        program->setLoading(body);
-        QMetaObject::invokeMethod(metadataService_, [this, body, primaryKey, generation]() {
-            metadataService_->loadProgramSource(body, generation);
+        const bool bodyFirst = program->currentKey().type == DatabaseObjectType::PackageBody;
+        const ObjectKey first = bodyFirst ? body : primaryKey;
+        const ObjectKey second = bodyFirst ? primaryKey : body;
+        program->setLoading(first);
+        program->setLoading(second);
+        QMetaObject::invokeMethod(metadataService_, [this, first, second, primaryKey, generation]() {
+            metadataService_->loadProgramSource(first, generation);
+            metadataService_->loadProgramSource(second, generation);
             metadataService_->loadDependencies(primaryKey, generation);
+        }, Qt::QueuedConnection);
+    } else {
+        program->setLoading(primaryKey);
+        QMetaObject::invokeMethod(metadataService_, [this, primaryKey, generation]() {
+            metadataService_->loadProgramSource(primaryKey, generation);
+            metadataService_->loadDependencies(primaryKey, generation);
+            if (primaryKey.type == DatabaseObjectType::View)
+                metadataService_->loadColumns(primaryKey, generation);
         }, Qt::QueuedConnection);
     }
     syncWindowBrowser();
@@ -13375,6 +13598,36 @@ TestDocumentWidget* MainWindow::createTestWindow(
         const ObjectKey& key, bool connectSession,
         const QString& routineName, const QString& signature) {
     auto* test = new TestDocumentWidget(key, documentTabs_, ++documentCounter_);
+    test->setPackageBreakpointLookup([this, test](const DmdbgFrameInfo& location, int& sourceLine) {
+        using Match = TestDocumentWidget::PackageBreakpoint;
+        const ObjectKey key{test->connectionProfileId(), location.schema, DatabaseObjectType::Package,
+            location.method.section(QLatin1Char('.'), 0, 0)};
+        const QString method = location.method.section(QLatin1Char('.'), -1);
+        bool enabled = false;
+        const int cached = ProgramDocumentWidget::cachedBreakpointLine(key, method,
+            location.line, location.sourceText, enabled);
+        if (!enabled) return Match::None;
+        if (auto* program = findProgram(key)) {
+            if (program->bodyBreakpointLines().isEmpty()) return Match::Pending;
+            sourceLine = program->bodyDebugLine(method, location.line, location.sourceText);
+            if (!sourceLine) return Match::Unmapped;
+            return program->bodyBreakpointLines().contains(sourceLine) ? Match::Hit : Match::Pending;
+        }
+        if (cached < 0) return Match::Unmapped;
+        sourceLine = cached;
+        return cached > 0 ? Match::Hit : Match::Pending;
+    });
+    connect(test, &TestDocumentWidget::packageBreakpointReached, this,
+        [this, test](const QString& schema, const QString& name, int line) {
+            const ObjectKey body{test->connectionProfileId(), schema, DatabaseObjectType::PackageBody, name};
+            if (!findProgram(body) && body.connectionId == metadataProfile_.id) openProgram(body);
+            if (auto* program = findProgram(body)) {
+                documentTabs_->setCurrentWidget(program);
+                if (auto* toolbar = program->createSourceDebugToolbar(test))
+                    test->populateSourceDebugToolbar(toolbar);
+                program->navigateToLocation(body, line, 1, true);
+            }
+        });
     if (!routineName.isEmpty() || !signature.isEmpty()) {
         test->setPreferredRoutine(routineName, signature);
     }
@@ -13399,7 +13652,12 @@ TestDocumentWidget* MainWindow::createTestWindow(
     });
     connect(test, &TestDocumentWidget::errorFrameActivated, this,
         [this, test](const RuntimeErrorFrame& frame) {
-            openRuntimeErrorFrame(test->connectionProfileId(), frame);
+            RuntimeErrorFrame request = frame;
+            if (request.debugPause) {
+                debugNavigationOwner_ = test;
+                request.debugNavigationToken = ++debugNavigationToken_;
+            }
+            openRuntimeErrorFrame(test->connectionProfileId(), request);
         });
     connect(test, &TestDocumentWidget::objectDrillRequested, this,
         [this, test](ObjectKey context, QStringList parts) {
@@ -13407,6 +13665,8 @@ TestDocumentWidget* MainWindow::createTestWindow(
         });
     connect(test, &TestDocumentWidget::dmdbgCredentialRequested, this,
         [this, test]() { startDmdbgForTestWindow(test); });
+    connect(test, &TestDocumentWidget::sourceDebugReturnRequested, this,
+        [this, test]() { documentTabs_->setCurrentWidget(test); });
     if (!key.name.isEmpty() && !metadataProfile_.id.isEmpty()
             && metadataProfile_.id == key.connectionId) {
         test->setLoading();
@@ -13435,6 +13695,10 @@ void MainWindow::openRuntimeErrorFrame(
 
 void MainWindow::openResolvedRuntimeErrorFrame(
     const QString& connectionId, const RuntimeErrorFrame& frame) {
+    auto* debugSession = frame.debugPause ? debugNavigationOwner_.data() : nullptr;
+    if (frame.debugPause && (!debugSession || !debugSession->debugSessionActive()
+            || frame.debugNavigationToken != debugNavigationToken_
+            || debugSession->connectionProfileId() != connectionId)) return;
     DatabaseObjectType targetType;
     ObjectKey openKey{connectionId, frame.schema,
         DatabaseObjectType::Procedure, frame.objectName};
@@ -13465,7 +13729,11 @@ void MainWindow::openResolvedRuntimeErrorFrame(
                 target.type = DatabaseObjectType::PackageBody;
             }
             documentTabs_->setCurrentWidget(program);
-            program->navigateToLocation(target, frame.line, qMax(1, frame.column));
+            if (debugSession) {
+                if (auto* toolbar = program->createSourceDebugToolbar(debugSession))
+                    debugSession->populateSourceDebugToolbar(toolbar);
+            }
+            program->navigateToLocation(target, frame.line, qMax(1, frame.column), frame.debugPause);
             return;
         }
         showObjectBrowserActivity(QStringLiteral(
@@ -13476,10 +13744,14 @@ void MainWindow::openResolvedRuntimeErrorFrame(
     if (frame.objectType != QStringLiteral("PACKAGE BODY")) navigationKey.type = targetType;
     openProgram(openKey);
     if (ProgramDocumentWidget* program = findProgram(openKey)) {
+        if (debugSession) {
+            if (auto* toolbar = program->createSourceDebugToolbar(debugSession))
+                debugSession->populateSourceDebugToolbar(toolbar);
+        }
         if (frame.objectType == QStringLiteral("PACKAGE"))
             program->navigateToLocation(navigationKey, 1, 1);
         else if (frame.line > 0)
-            program->navigateToLocation(navigationKey, frame.line, qMax(1, frame.column));
+            program->navigateToLocation(navigationKey, frame.line, qMax(1, frame.column), frame.debugPause);
     }
     if (frame.objectType == QStringLiteral("PACKAGE")) showObjectBrowserActivity(
         QStringLiteral("%1.%2 仅有可见包规范，无法定位包体第 %3 行。")
@@ -13657,10 +13929,9 @@ void MainWindow::requestLegacyDataMigration() {
     if (legacyMigrationPreviewRunning_) return;
     legacyMigrationPreviewRunning_ = true;
     QPointer<HelpDocumentDialog> help = findChild<HelpDocumentDialog*>(QStringLiteral("helpDocumentDialog"));
-    const bool includeHistory = help && help->includeLegacyHistory();
     if (help) help->setLegacyMigrationBusy(true);
     auto* watcher = new QFutureWatcher<LegacyDataMigration::Preview>(this);
-    connect(watcher, &QFutureWatcher<LegacyDataMigration::Preview>::finished, this, [this, watcher, help, includeHistory]() {
+    connect(watcher, &QFutureWatcher<LegacyDataMigration::Preview>::finished, this, [this, watcher, help]() {
         legacyMigrationPreviewRunning_ = false;
         if (help) help->setLegacyMigrationBusy(false);
         // A closed help window should not reopen a surprise confirmation.
@@ -13674,8 +13945,7 @@ void MainWindow::requestLegacyDataMigration() {
             .arg(preview.credentials).arg(preview.overwrittenCredentials)
             + QStringLiteral("\n文件总量：%1 MiB\n范围：%2")
                 .arg(double(preview.bytes) / (1024 * 1024), 0, 'f', 2)
-                .arg(includeHistory ? QStringLiteral("配置及其余旧文件（含历史备份、草稿、日志等）")
-                    : QStringLiteral("仅连接、设置、集群配置和密码；历史文件不迁移"))
+                .arg(QStringLiteral("仅连接、设置、集群配置和密码；历史文件不迁移"))
             + QStringLiteral("\n跳过历史设置：%1 项（工作区历史、编辑器历史位置、旧更新状态等）")
                 .arg(preview.skippedHistoricalSettings);
         if (preview.error.isEmpty() && preview.conflicts.isEmpty()
@@ -13700,14 +13970,12 @@ void MainWindow::requestLegacyDataMigration() {
                 "请先退出旧版 ReidDmTools。"), QMessageBox::Yes | QMessageBox::Cancel, help);
         confirmation.setDefaultButton(QMessageBox::Cancel);
         if (confirmation.exec() != QMessageBox::Yes) return;
-        migrateLegacyHistoryOnClose_ = includeHistory;
         migrateLegacyDataOnClose_ = true;
         if (!close()) migrateLegacyDataOnClose_ = false;
     });
-    watcher->setFuture(QtConcurrent::run([help, includeHistory]() {
+    watcher->setFuture(QtConcurrent::run([help]() {
         LegacyDataMigration::Request request;
         request.overwriteExisting = true;
-        request.includeHistoricalFiles = includeHistory;
         auto tick = std::make_shared<QElapsedTimer>(); tick->start();
         request.progress = [help, tick](const LegacyDataMigration::Progress& progress) {
             if (tick->elapsed() < 100) return;
@@ -13836,7 +14104,6 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         QStringList arguments{QStringLiteral("--migrate-legacy-data"),
             QStringLiteral("--migration-overwrite"),
             QStringLiteral("--migration-parent-pid=%1").arg(QCoreApplication::applicationPid())};
-        if (migrateLegacyHistoryOnClose_) arguments.append(QStringLiteral("--migration-include-history"));
         if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), arguments,
                                     QCoreApplication::applicationDirPath())) {
             migrateLegacyDataOnClose_ = false;
@@ -13883,6 +14150,11 @@ UserEditorDocumentWidget* MainWindow::currentUserEditor() const {
 
 QWidget* MainWindow::currentSearchTarget() const {
     QWidget* page = documentTabs_ == nullptr ? nullptr : documentTabs_->currentWidget();
+    if (auto* program = qobject_cast<ProgramDocumentWidget*>(page)) {
+        auto* tabs = program->findChild<QTabWidget*>(QStringLiteral("programSourceTabs"));
+        auto* sql = tabs ? qobject_cast<SqlEditor*>(tabs->currentWidget()) : nullptr;
+        if (sql && sql->usesNativeEditor() && sql->hasEditorFocus()) return sql;
+    }
     QWidget* candidate = QApplication::focusWidget();
     const bool focusInPage = page != nullptr && candidate != nullptr
         && (candidate == page || page->isAncestorOf(candidate))
@@ -13911,11 +14183,29 @@ QWidget* MainWindow::currentSearchTarget() const {
         if (auto* editor = page->findChild<QPlainTextEdit*>(QStringLiteral("testScriptEditor"))) {
             return editor;
         }
+        if (auto* jsonEditor = page->findChild<JsonDocumentEditor*>()) {
+            if (auto* jsonTabs = jsonEditor->findChild<QTabWidget*>()) {
+                if (QWidget* tabPage = jsonTabs->currentWidget()) {
+                    if (auto* editor = tabPage->findChild<QPlainTextEdit*>()) return editor;
+                    if (auto* view = tabPage->findChild<QAbstractItemView*>()) return view;
+                }
+            }
+        }
     }
     return nullptr;
 }
 
 void MainWindow::showCurrentFindReplace(bool replaceMode) {
+    if (!replaceMode && documentTabs_ != nullptr) {
+        if (QWidget* page = documentTabs_->currentWidget()) {
+            if (auto* jsonEditor = page->findChild<JsonDocumentEditor*>()) {
+                if (jsonEditor->isVisible() && jsonEditor->isSourceTabActive()) {
+                    jsonEditor->showFindPanel();
+                    return;
+                }
+            }
+        }
+    }
     QWidget* target = currentSearchTarget();
     if (target == nullptr) return;
     if (findReplaceDialog_ == nullptr) {
@@ -14109,8 +14399,8 @@ bool MainWindow::hasUsableLayout() const {
         && uncommentSelectionAction_->isEnabled()
             == (editableSqlEditor != nullptr && editableSqlEditor->canUncommentSelection());
 
-    return report(QStringLiteral("mainWindowMinimumWidth"), minimumWidth() == 960)
-        && report(QStringLiteral("mainWindowMinimumHeight"), minimumHeight() == 640)
+    return report(QStringLiteral("mainWindowMinimumWidth"), minimumWidth() == 800)
+        && report(QStringLiteral("mainWindowMinimumHeight"), minimumHeight() == 600)
         && report(QStringLiteral("documentTabsExists"), documentTabs_ != nullptr)
         && report(QStringLiteral("documentTabsWidth"), documentTabs_ != nullptr && documentTabs_->width() >= 300,
             documentTabs_ != nullptr ? QStringLiteral("actual=") + QString::number(documentTabs_->width()) : QString{})
@@ -14303,7 +14593,8 @@ bool MainWindow::hasUsableLayout() const {
             && activeConnectionSelector_->toolTip().contains(activeConnectionSelector_->text())
             && activeConnectionSelector_->accessibleName().contains(activeConnectionSelector_->text()))
         && report(QStringLiteral("primaryToolBarCandidatesReady"),
-            primaryToolBarCandidates_.size() == 12
+            primaryToolBarCandidates_.size() == 11
+            && !primaryToolBarCandidates_.contains(executePlanAction_)
             && !primaryToolBarCandidates_.contains(openAction_)
             && !primaryToolBarCandidates_.contains(saveAction_)
             && !primaryToolBarCandidates_.contains(openCursorObjectAction_)
@@ -14327,8 +14618,8 @@ bool MainWindow::hasUsableLayout() const {
             && snippetMenu_->objectName() == QStringLiteral("editorSnippetMenu")
             && snippetMenu_->menuAction()->isEnabled() == (editableSqlEditor != nullptr))
         && report(QStringLiteral("snippetUndoRedoRespectEditorState"),
-            undoAction_->isEnabled() == (editableSqlEditor != nullptr && editableSqlEditor->document()->isUndoAvailable())
-            && redoAction_->isEnabled() == (editableSqlEditor != nullptr && editableSqlEditor->document()->isRedoAvailable()))
+            undoAction_->isEnabled() == (editableSqlEditor != nullptr && editableSqlEditor->canUndoText())
+            && redoAction_->isEnabled() == (editableSqlEditor != nullptr && editableSqlEditor->canRedoText()))
         && report(QStringLiteral("executeActionHasNoMenu"),
             executeAction_ != nullptr && executeAction_->menu() == nullptr)
         && report(QStringLiteral("commandExecuteActionExists"), executeAction_ != nullptr)
@@ -14383,6 +14674,7 @@ bool MainWindow::hasUsableLayout() const {
                 labels.append(action->objectName()==QStringLiteral("packageBodyBackupsAction")?QStringLiteral("包体备份与恢复"):action->text());
             }
             return labels==QStringList{
+                QStringLiteral("执行计划"),
                 QStringLiteral("DBA 管理"),QStringLiteral("包体备份与恢复"),QStringLiteral("清理历史记录…"),QStringLiteral("数据库参数"),QStringLiteral("数据版本"),QStringLiteral("数据库许可证"),QStringLiteral("代码补全"),
             };
         }())
@@ -14535,7 +14827,7 @@ bool MainWindow::hasUsableLayout() const {
             && qApp->styleSheet().contains(QStringLiteral("QMainWindow::separator:hover")))
         && report(QStringLiteral("defaultConnectionStateText"),
             defaultConnectionState_ != nullptr
-            && defaultConnectionState_->text() == QStringLiteral("对象连接：未连接"))
+            && defaultConnectionState_->text() == QStringLiteral("主连接：未连接"))
         && report(QStringLiteral("connectionStateText"), connectionState_ != nullptr
             && connectionState_->text().startsWith(QStringLiteral("当前会话：")))
         && report(QStringLiteral("unconnectedSqlWindowSessionDetails"),
@@ -14742,6 +15034,23 @@ bool MainWindow::selfTestCommandSourceNavigation(
     auto* opened = qobject_cast<CommandDocumentWidget*>(documentTabs_->currentWidget());
     const bool externalWindowUsesNewCommandConnection = opened != nullptr && opened != source
         && opened->connectionProfileId() == profile.id && !opened->isConnected();
+    if (!opened) return false;
+    if (opened->filePath().isEmpty()) {
+        QEventLoop readLoop;
+        QTimer deadline;
+        deadline.setSingleShot(true);
+        connect(&deadline, &QTimer::timeout, &readLoop, &QEventLoop::quit);
+        connect(opened, &CommandDocumentWidget::titleChanged, &readLoop, [&]() {
+            if (!opened->filePath().isEmpty()) readLoop.quit();
+        });
+        deadline.start(5'000);
+        readLoop.exec();
+    }
+    if (opened->filePath() != externalPath
+            || opened->scriptText() != QStringLiteral("SELECT 3;\nSELECT 4;\n")) {
+        qWarning("Command navigation: the new tab did not load the referenced script contents.");
+        return false;
+    }
 
     emit source->openSourceRequested(sourcePath, 2);
     const bool publishDurationFormatting =

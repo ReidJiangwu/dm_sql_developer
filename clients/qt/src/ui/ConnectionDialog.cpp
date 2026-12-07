@@ -1097,7 +1097,7 @@ bool ConnectionDialog::confirmUnsavedChanges() {
     const auto choice = MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("连接参数尚未保存"),
         QStringLiteral("是否保存当前连接参数？密码仅在验证成功后按所选设置保存。"),
         QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Cancel,
-        QStringLiteral("保存参数"), QStringLiteral("放弃修改"), QStringLiteral("取消切换"));
+        QStringLiteral("保存"), QStringLiteral("丢弃"), QStringLiteral("取消"));
     if (choice == QMessageBox::Cancel) return false;
     return choice == QMessageBox::No || saveForm(false);
 }
@@ -1573,7 +1573,7 @@ void ConnectionDialog::importProfiles(bool sqlLark) {
             QStringLiteral("有 %1 个同名连接。是否用导入参数覆盖，并保留本机已保存密码？")
                 .arg(replaced), QMessageBox::Yes | QMessageBox::Cancel,
             QMessageBox::Cancel,
-            QStringLiteral("覆盖同名连接"), QStringLiteral("取消导入")) != QMessageBox::Yes) {
+            QStringLiteral("覆盖"), QStringLiteral("取消")) != QMessageBox::Yes) {
         return;
     }
     const auto current = store_.load(&error);
@@ -1946,7 +1946,7 @@ void ConnectionDialog::testConnection(bool connectAfterSuccess) {
                         QStringLiteral("%1\n\n检测结果建议拓扑为“%2”。是否应用到当前配置？")
                             .arg(report.summary(), suggestion),
                         QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("应用建议"), QStringLiteral("保留当前配置"))
+            QStringLiteral("应用"), QStringLiteral("取消"))
                     == QMessageBox::Yes) {
                     topologyCombo_->setCurrentIndex(topologyCombo_->findData(
                         static_cast<int>(report.suggestedTopology)));
@@ -2012,7 +2012,7 @@ bool ConnectionDialog::storeEnteredCredential(bool connectAfterSuccess) {
                     "替换后旧密码将无法恢复；选择“仅本次使用”会保留旧记录，不保存新密码。\n\n%1")
                     .arg(backup.message),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-                QStringLiteral("替换旧密码"), QStringLiteral("仅本次使用"))
+                QStringLiteral("替换"), QStringLiteral("仅本次使用"))
             : QMessageBox::No;
         if (guard.isNull()) { password.fill('\0'); return false; }
         if (choice != QMessageBox::Yes) {
@@ -2101,7 +2101,7 @@ void ConnectionDialog::removeStoredCredential() {
     if (MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("移除已保存密码"),
             QStringLiteral("确定从本机安全凭据库中移除此连接的密码吗？"),
             QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel,
-            QStringLiteral("移除密码"), QStringLiteral("保留密码")) != QMessageBox::Yes) {
+            QStringLiteral("移除"), QStringLiteral("取消")) != QMessageBox::Yes) {
         suppressSavePasswordToggle_ = true;
         savePassword_->setChecked(true);
         suppressSavePasswordToggle_ = false;
@@ -2164,7 +2164,7 @@ bool ConnectionDialog::deleteSavedProfile(const QString& profileId, QWidget* con
                 .arg(profile.name, connectionEnvironmentLabel(profile.environment),
                     profile.group.isEmpty() ? QStringLiteral("未分组") : profile.group),
             QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel,
-            QStringLiteral("删除连接及密码"), QStringLiteral("保留连接")) != QMessageBox::Yes) {
+            QStringLiteral("删除"), QStringLiteral("取消")) != QMessageBox::Yes) {
         setStatusMessage(QStringLiteral("已取消删除连接。"));
         return false;
     }

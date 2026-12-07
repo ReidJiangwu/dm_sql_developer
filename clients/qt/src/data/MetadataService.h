@@ -55,6 +55,8 @@ public slots:
     void loadMissingPackageBodies(QString schema, quint64 generation);
     void loadTestTargets(ObjectKey key, quint64 generation);
     void compileProgram(ProgramCompileRequest request, quint64 generation);
+    void checkCompileBlockers(ProgramCompileRequest request, quint64 requestId, quint64 generation);
+    void closeSessionsAndCompile(QVector<qint64> sessionIds, ProgramCompileRequest request, quint64 generation);
     void compileObject(ObjectKey key, quint64 generation, quint64 requestId = 0);
     void compileInvalidObjects(InvalidCompileRequest request, quint64 generation);
     void checkPackageBodyBackup(QString path, quint64 requestId, quint64 generation, bool stash = false);
@@ -93,6 +95,8 @@ signals:
     void objectSearchFailed(SessionError error, quint64 generation, quint64 requestId);
     void objectReferenceResolved(quint64 requestId, QStringList parts,
         QVector<MetadataObject> objects, quint64 generation);
+    void compileBlockersReady(quint64 requestId, ProgramCompileRequest request,
+        QVector<QStringList> blockers, quint64 generation);
     void columnsReady(ObjectKey key, QVector<MetadataColumn> columns, quint64 generation);
     void columnsFailed(ObjectKey key, SessionError error, quint64 generation);
     void constraintsReady(ObjectKey key, QVector<MetadataConstraint> constraints, quint64 generation);

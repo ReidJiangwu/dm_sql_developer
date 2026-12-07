@@ -48,6 +48,7 @@
 #include <QSizePolicy>
 #include <QSplitter>
 #include <QSpinBox>
+#include <QStyle>
 #include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -57,6 +58,7 @@
 #include <QToolBar>
 #include <QWidgetAction>
 #include <QToolButton>
+#include <QVariant>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -409,6 +411,7 @@ bool parseTestAsset(const QByteArray& state, ParsedTestAsset* parsed, QString* e
         workspace.insert(QStringLiteral("breakpointLine"),
             breakpoints.isEmpty() ? 1 : breakpoints.first().toInt(1));
         workspace.insert(QStringLiteral("breakpoints"), breakpoints);
+        workspace.insert(QStringLiteral("disabledBreakpoints"), ui.value(QStringLiteral("disabledBreakpoints")));
         const QJsonValue watches = ui.value(QStringLiteral("watches"));
         if (!watches.isUndefined() && !watches.isArray()) {
             if (error != nullptr) *error = QStringLiteral("Test Script 监视表达式无效。");
@@ -523,20 +526,23 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     commit_->setProperty("quietAction", true);
     rollback_ = new QPushButton(QStringLiteral("回滚"), toolbar);
     rollback_->setProperty("quietAction", true);
-    runDebug_ = new QPushButton(QStringLiteral("开始调试"), toolbar);
+    runDebug_ = new QPushButton(QStringLiteral("开始"), toolbar);
     runDebug_->setProperty("quietAction", true);
-    startDmdbg_ = new QPushButton(QStringLiteral("连接 dmdbg"), toolbar);
+    startDmdbg_ = new QPushButton(QStringLiteral("开始"), toolbar);
     continueDebug_ = new QPushButton(QStringLiteral("继续"), toolbar);
     stepInto_ = new QPushButton(QStringLiteral("进入"), toolbar);
-    stepOver_ = new QPushButton(QStringLiteral("跳过"), toolbar);
-    stepOut_ = new QPushButton(QStringLiteral("跳出"), toolbar);
-    stopDebug_ = new QPushButton(QStringLiteral("结束调试"), toolbar);
+    stepOver_ = new QPushButton(QStringLiteral("步过"), toolbar);
+    stepOut_ = new QPushButton(QStringLiteral("返回"), toolbar);
+    stopDebug_ = new QPushButton(QStringLiteral("结束"), toolbar);
+    startDmdbg_->setProperty("role", QStringLiteral("primary"));
+    continueDebug_->setProperty("role", QStringLiteral("primary"));
+    for (QPushButton* button : {stepInto_, stepOver_, stepOut_, stopDebug_}) {
+        button->setProperty("role", QStringLiteral("secondary"));
+    }
     continueDebug_->setShortcut(QKeySequence(Qt::Key_F5));
     stepInto_->setShortcut(QKeySequence(Qt::Key_F6));
     stepOver_->setShortcut(QKeySequence(Qt::Key_F7));
-    continueDebug_->setToolTip(QStringLiteral("继续（F5）"));
-    stepInto_->setToolTip(QStringLiteral("进入（F6）"));
-    stepOver_->setToolTip(QStringLiteral("跳过（F7）"));
+    stopDebug_->setToolTip(QStringLiteral("结束当前调试会话"));
     toolbar->addWidget(connectionSelector_);
     toolbar->addSeparator();
     toolbar->addWidget(run_);
@@ -631,6 +637,32 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
             emit objectDrillRequested(std::move(context), parts);
         });
     scriptLayout->addWidget(scriptEditor_, 1);
+    debugSourcePane_ = new QWidget(scriptPage);
+    debugSourcePane_->setObjectName(QStringLiteral("testDebugSourcePane"));
+    auto* debugSourceLayout = new QVBoxLayout(debugSourcePane_);
+    debugSourceLayout->setContentsMargins(0, 0, 0, 0);
+    debugSourceLayout->setSpacing(0);
+    auto* debugSourceBar = new QToolBar(QStringLiteral("调试源码"), debugSourcePane_);
+    debugSourceBar->setProperty("secondaryToolBar", true);
+    debugSourceLocation_ = new QLabel(debugSourceBar);
+    debugSourceLocation_->setTextFormat(Qt::PlainText);
+    debugSourceBar->addWidget(debugSourceLocation_);
+    auto* openDebugSource = debugSourceBar->addAction(QStringLiteral("打开完整源码"));
+    connect(openDebugSource, &QAction::triggered, this, [this] {
+        if (dmdbgPaused_) showDebugLocation(displayedDebugLocation_);
+    });
+    debugSourceLayout->addWidget(debugSourceBar);
+    debugSourceText_ = new QPlainTextEdit(debugSourcePane_);
+    debugSourceText_->setObjectName(QStringLiteral("testPausedSource"));
+    debugSourceText_->setAccessibleName(QStringLiteral("当前调试语句"));
+    debugSourceText_->setReadOnly(true);
+    debugSourceText_->setFont(Theme::editorFont());
+    debugSourceText_->setLineWrapMode(QPlainTextEdit::NoWrap);
+    debugSourceText_->setMaximumHeight(debugSourceText_->fontMetrics().lineSpacing() * 5);
+    debugSourceText_->setPlaceholderText(QStringLiteral("调试器未返回这一行的源码。"));
+    debugSourceLayout->addWidget(debugSourceText_);
+    debugSourcePane_->hide();
+    scriptLayout->addWidget(debugSourcePane_);
     splitter_->addWidget(scriptPage);
 
     resultTabs_ = new QTabWidget(splitter_);
@@ -760,6 +792,13 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     clearMessages_ = messagesToolbar->addAction(QStringLiteral("清空消息"));
     clearMessages_->setObjectName(QStringLiteral("clearTestMessages"));
     clearMessages_->setToolTip(QStringLiteral("清空消息和本次 DBMS_OUTPUT；执行期间不可清空。"));
+    finishDebugFromMessages_ = messagesToolbar->addAction(QStringLiteral("结束"));
+    finishDebugFromMessages_->setObjectName(QStringLiteral("finishDebugFromMessages"));
+    finishDebugFromMessages_->setToolTip(QStringLiteral("结束调试会话"));
+    if (auto* button = messagesToolbar->widgetForAction(finishDebugFromMessages_))
+        button->setProperty("debugFinishPending", true);
+    connect(finishDebugFromMessages_, &QAction::triggered, stopDebug_, &QPushButton::click);
+    finishDebugFromMessages_->setVisible(false);
     messagesLayout->addWidget(messagesToolbar);
     messages_ = new QPlainTextEdit(messagesPage_); LogView::configure(messages_);
     messagesLayout->addWidget(messages_, 1);
@@ -797,6 +836,33 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     resultTabs_->addTab(dbmsOutputPane_, QStringLiteral("输出"));
     resultTabs_->addTab(errors_, QStringLiteral("错误堆栈"));
 
+    auto* routineCallPage = new QWidget(resultTabs_);
+    routineCallPage->setObjectName(QStringLiteral("testRoutineCallPage"));
+    auto* routineCallLayout = new QVBoxLayout(routineCallPage);
+    routineCallLayout->setContentsMargins(0, 0, 0, 0);
+    routineCallStatus_ = new QLabel(routineCallPage);
+    routineCallStatus_->setObjectName(QStringLiteral("testRoutineCallStatus"));
+    routineCallStatus_->setWordWrap(true);
+    routineCallLayout->addWidget(routineCallStatus_);
+    routineCalls_ = new QTableWidget(0, 6, routineCallPage);
+    routineCalls_->setObjectName(QStringLiteral("testRoutineCalls"));
+    routineCalls_->setHorizontalHeaderLabels({QStringLiteral("层级"), QStringLiteral("调用方"),
+        QStringLiteral("被调用程序"), QStringLiteral("指令偏移"), QStringLiteral("次数"),
+        QStringLiteral("耗时 (ms)")});
+    routineCalls_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    routineCalls_->verticalHeader()->hide();
+    auto* routineCallHeader = routineCalls_->horizontalHeader();
+    routineCallHeader->setSectionResizeMode(QHeaderView::ResizeToContents);
+    for (const int column : {1, 2}) {
+        routineCallHeader->setSectionResizeMode(column, QHeaderView::Interactive);
+        routineCalls_->setColumnWidth(column, 320);
+    }
+    routineCallLayout->addWidget(routineCalls_, 1);
+    connect(routineCalls_, &QTableWidget::itemActivated, this,
+        [this](QTableWidgetItem* item) { openMessageObject(item->data(Qt::UserRole).toStringList()); });
+    resultTabs_->addTab(routineCallPage, QStringLiteral("调用链路"));
+    showRoutineCalls({});
+
     auto* debugPage = new QWidget(resultTabs_);
     auto* debugLayout = new QVBoxLayout(debugPage);
     debugLayout->setContentsMargins(0, 0, 0, 0);
@@ -808,8 +874,8 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     debugStepToolbar->setFloatable(false);
     debugStepToolbar->addWidget(startDmdbg_);
     debugStepToolbar->addWidget(continueDebug_);
-    debugStepToolbar->addWidget(stepInto_);
     debugStepToolbar->addWidget(stepOver_);
+    debugStepToolbar->addWidget(stepInto_);
     debugStepToolbar->addWidget(stepOut_);
     debugStepToolbar->addWidget(stopDebug_);
     debugStatus_ = new QLabel(debugStepToolbar);
@@ -817,6 +883,7 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     debugStepToolbar->addWidget(debugStatus_);
     debugLayout->addWidget(debugStepToolbar);
     auto* debugTabs = new QTabWidget(debugPage);
+    debugTabs_ = debugTabs;
     auto* stackPage = new QWidget(debugTabs);
     auto* stackLayout = new QVBoxLayout(stackPage);
     stackLayout->setContentsMargins(0, 0, 0, 0);
@@ -979,6 +1046,7 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     session_->moveToThread(sessionThread_);
     connect(sessionThread_, &QThread::finished, session_, &QObject::deleteLater);
     connect(session_, &DpiSession::connected, this, [this](const ConnectionProfile& profile) {
+        showRoutineCalls({});
         profile_ = profile;
         connectingProfile_ = {};
         connected_ = true;
@@ -1055,9 +1123,14 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     sessionThread_->start();
 
     dmdbg_ = new DmdbgProcessAdapter(this);
+    connect(dmdbg_, &DmdbgProcessAdapter::breakpointWaitNotice, messages_, &QPlainTextEdit::appendPlainText);
+    connect(dmdbg_, &DmdbgProcessAdapter::executionWaitNotice, messages_, &QPlainTextEdit::appendPlainText);
     dmdbgPath_ = findDmdbg(QCoreApplication::applicationDirPath());
     connect(dmdbg_, &DmdbgProcessAdapter::stateChanged, this,
-        [this](DmdbgProcessState, const QString& detail) {
+        [this](DmdbgProcessState state, const QString& detail) {
+            debugTransportDetail_ = state == DmdbgProcessState::WaitingResponse ? detail : QString();
+            if (state == DmdbgProcessState::Starting) debugSessionError_.clear();
+            if (state == DmdbgProcessState::Stopping) queuedDebugAction_ = DebugAction::None;
             activityState_->setToolTip(detail);
             activityState_->setText(compactActivityText(detail));
             updateActions();
@@ -1065,7 +1138,11 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     connect(dmdbg_, &DmdbgProcessAdapter::runtimeStateChanged, this,
         [this](DmdbgRuntimeState state) {
             dmdbgPaused_ = state == DmdbgRuntimeState::Debugging;
-            if (!dmdbgPaused_) scriptEditor_->setDebugLine(0);
+            if (!dmdbgPaused_) {
+                queuedDebugAction_ = DebugAction::None;
+                scriptEditor_->setDebugLine(0);
+                if (state != DmdbgRuntimeState::Running) presentDebugLocation({});
+            }
             updateActions();
         });
     connect(dmdbg_, &DmdbgProcessAdapter::ready, this,
@@ -1083,9 +1160,12 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     connect(dmdbg_, &DmdbgProcessAdapter::commandFailed, this,
         &TestDocumentWidget::handleDmdbgCommandFailure);
     connect(dmdbg_, &DmdbgProcessAdapter::failed, this, [this](const QString& detail) {
+        debugSessionError_ = detail;
+        tracingPackage_ = false;
         pendingDebugRun_ = false;
         pendingEntryBreakpoint_ = false;
         entryBreakpointNumber_ = 0;
+        queuedDebugAction_ = DebugAction::None;
         dmdbgSetupStage_ = DmdbgSetupStage::None;
         pendingDmdbgSql_.clear();
         dmdbgConfigured_ = false;
@@ -1094,9 +1174,12 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
         updateActions();
     });
     connect(dmdbg_, &DmdbgProcessAdapter::stopped, this, [this](bool normal) {
+        if (normal) debugSessionError_.clear();
+        tracingPackage_ = false;
         pendingDebugRun_ = false;
         pendingEntryBreakpoint_ = false;
         entryBreakpointNumber_ = 0;
+        queuedDebugAction_ = DebugAction::None;
         dmdbgSetupStage_ = DmdbgSetupStage::None;
         pendingDmdbgSql_.clear();
         dmdbgConfigured_ = false;
@@ -1112,7 +1195,7 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
             iterator.value() = 0;
         }
         refreshBreakpointTable();
-        scriptEditor_->setDebugLine(0);
+        presentDebugLocation({});
         messages_->appendPlainText(normal
             ? QStringLiteral("dmdbg 已正常结束。")
             : QStringLiteral("dmdbg 会话异常结束。"));
@@ -1128,16 +1211,50 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
     connect(startDmdbg_, &QPushButton::clicked, this, &TestDocumentWidget::beginDebugging);
     connect(runDebug_, &QPushButton::clicked, this, &TestDocumentWidget::beginDebugging);
     connect(continueDebug_, &QPushButton::clicked,
-        dmdbg_, &DmdbgProcessAdapter::continueExecution);
-    connect(stepInto_, &QPushButton::clicked, dmdbg_, &DmdbgProcessAdapter::stepInto);
-    connect(stepOver_, &QPushButton::clicked, dmdbg_, &DmdbgProcessAdapter::stepOver);
-    connect(stepOut_, &QPushButton::clicked, dmdbg_, &DmdbgProcessAdapter::stepOut);
+        this, [this] { requestDebugAction(DebugAction::Continue); });
+    connect(stepInto_, &QPushButton::clicked, this, [this] { requestDebugAction(DebugAction::StepInto); });
+    connect(stepOver_, &QPushButton::clicked, this, [this] { requestDebugAction(DebugAction::StepOver); });
+    connect(stepOut_, &QPushButton::clicked, this, [this] { requestDebugAction(DebugAction::StepOut); });
     connect(stopDebug_, &QPushButton::clicked, dmdbg_, &DmdbgProcessAdapter::stop);
+    connect(scriptEditor_, &SqlEditor::contextMenuAboutToShow, this, [this](QMenu* menu, int position) {
+        // Generated wrappers and their target routine have different line numbers.
+        if (generatedScriptMatchesEditor()) return;
+        const int line = scriptEditor_->document()->findBlock(position).blockNumber() + 1;
+        const bool exists = breakpoints_.contains(line) || disabledBreakpointLines_.contains(line);
+        menu->addSeparator();
+        auto* action = menu->addAction(exists ? QStringLiteral("移除断点") : QStringLiteral("添加断点"));
+        action->setEnabled(!scriptText().trimmed().isEmpty()
+            && dmdbg_->state() != DmdbgProcessState::WaitingResponse
+            && dmdbg_->runtimeState() != DmdbgRuntimeState::Running);
+        connect(action, &QAction::triggered, this, [this, line, exists] {
+            if (exists) removeBreakpoint(line);
+            else addBreakpoint(line);
+        });
+    });
+    connect(breakpointTable_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem* item) {
+        if (item->column() != 0) return;
+        const int line = item->data(Qt::UserRole).toInt();
+        if (dmdbg_->state() == DmdbgProcessState::WaitingResponse
+                || dmdbg_->runtimeState() == DmdbgRuntimeState::Running) {
+            refreshBreakpointTable();
+            return;
+        }
+        if (item->checkState() == Qt::Checked) {
+            disabledBreakpointLines_.remove(line);
+            addBreakpoint(line);
+        } else {
+            removeBreakpoint(line);
+            if (!breakpoints_.contains(line)) disabledBreakpointLines_.insert(line);
+            refreshBreakpointTable();
+        }
+    });
     connect(addBreakpoint_, &QPushButton::clicked, this,
         [this]() { addBreakpoint(breakpointLine_->value()); });
     connect(removeBreakpoint_, &QPushButton::clicked,
         this, &TestDocumentWidget::removeSelectedBreakpoint);
     connect(clearBreakpoints_, &QPushButton::clicked, this, [this]() {
+        disabledBreakpointLines_.clear();
+        assetModified_ = true;
         const QList<int> lines = breakpoints_.keys();
         for (int line : lines) {
             const int number = breakpoints_.value(line);
@@ -1159,15 +1276,20 @@ TestDocumentWidget::TestDocumentWidget(ObjectKey key, QWidget* parent, int docum
         this, &TestDocumentWidget::refreshDebugViews);
     connect(variableName_, &QLineEdit::returnPressed,
         this, &TestDocumentWidget::addWatchExpression);
-    connect(stackTable_, &QTableWidget::cellDoubleClicked, this,
-        [this](int row, int) {
-            if (row < 0 || row >= stackTable_->rowCount()) return;
-            DmdbgFrameInfo location;
-            location.schema = stackTable_->item(row, 1)->text();
-            location.method = stackTable_->item(row, 2)->text();
-            location.line = stackTable_->item(row, 4)->text().toInt();
-            showDebugLocation(location);
-        });
+    const auto stackLocation = [this](int row) {
+        DmdbgFrameInfo location;
+        location.schema = stackTable_->item(row, 1)->text();
+        location.method = stackTable_->item(row, 2)->text();
+        location.line = stackTable_->item(row, 4)->text().toInt();
+        location.sourceText = stackTable_->item(row, 5)->text();
+        return location;
+    };
+    connect(stackTable_, &QTableWidget::cellClicked, this, [this, stackLocation](int row, int) {
+        if (dmdbgPaused_) presentDebugLocation(stackLocation(row));
+    });
+    connect(stackTable_, &QTableWidget::cellDoubleClicked, this, [this, stackLocation](int row, int) {
+        if (dmdbgPaused_) showDebugLocation(stackLocation(row));
+    });
     connect(frameUp_, &QPushButton::clicked, dmdbg_, &DmdbgProcessAdapter::frameUp);
     connect(frameDown_, &QPushButton::clicked, dmdbg_, &DmdbgProcessAdapter::frameDown);
     connect(variableName_, &QLineEdit::textChanged,
@@ -1317,13 +1439,17 @@ bool TestDocumentWidget::saveTestAsset(const QString& path, QString* error) {
     QJsonObject ui;
     ui.insert(QStringLiteral("splitRatio"), splitRatio);
     const QStringList resultPageIds{QStringLiteral("parameters"), QStringLiteral("messages"),
-        QStringLiteral("output"), QStringLiteral("errors"), QStringLiteral("debug")};
-    const QList<int> legacyResultPages{0, 4, 2, 3, 5};
+        QStringLiteral("output"), QStringLiteral("errors"), QStringLiteral("calls"),
+        QStringLiteral("debug")};
+    const QList<int> legacyResultPages{0, 4, 2, 3, 4, 5};
     ui.insert(QStringLiteral("resultTabId"), resultPageIds.value(resultTabs_->currentIndex()));
     ui.insert(QStringLiteral("resultTab"), legacyResultPages.value(resultTabs_->currentIndex()));
     QJsonArray savedBreakpoints;
     for (int line : breakpoints_.keys()) savedBreakpoints.append(line);
     ui.insert(QStringLiteral("breakpoints"), savedBreakpoints);
+    QJsonArray disabled;
+    for (int line : disabledBreakpointLines_) disabled.append(line);
+    ui.insert(QStringLiteral("disabledBreakpoints"), disabled);
     QJsonArray savedWatches;
     for (const QString& expression : watches_.keys()) savedWatches.append(expression);
     ui.insert(QStringLiteral("watches"), savedWatches);
@@ -1507,12 +1633,16 @@ QByteArray TestDocumentWidget::workspaceState() const {
     QJsonArray savedBreakpoints;
     for (int line : breakpoints_.keys()) savedBreakpoints.append(line);
     root.insert(QStringLiteral("breakpoints"), savedBreakpoints);
+    QJsonArray disabled;
+    for (int line : disabledBreakpointLines_) disabled.append(line);
+    root.insert(QStringLiteral("disabledBreakpoints"), disabled);
     QJsonArray savedWatches;
     for (const QString& expression : watches_.keys()) savedWatches.append(expression);
     root.insert(QStringLiteral("watches"), savedWatches);
     const QStringList resultPageIds{QStringLiteral("parameters"), QStringLiteral("messages"),
-        QStringLiteral("output"), QStringLiteral("errors"), QStringLiteral("debug")};
-    const QList<int> legacyResultPages{0, 4, 2, 3, 5};
+        QStringLiteral("output"), QStringLiteral("errors"), QStringLiteral("calls"),
+        QStringLiteral("debug")};
+    const QList<int> legacyResultPages{0, 4, 2, 3, 4, 5};
     root.insert(QStringLiteral("resultTabId"), resultPageIds.value(resultTabs_->currentIndex()));
     root.insert(QStringLiteral("resultTab"), legacyResultPages.value(resultTabs_->currentIndex()));
     QJsonArray splitSizes;
@@ -1563,6 +1693,10 @@ void TestDocumentWidget::restoreWorkspaceState(const QByteArray& state) {
     for (const QJsonValue& value : savedBreakpoints) {
         if (value.isDouble() && value.toInt() > 0) breakpoints_.insert(value.toInt(), 0);
     }
+    disabledBreakpointLines_.clear();
+    for (const auto value : root.value(QStringLiteral("disabledBreakpoints")).toArray()) {
+        if (value.toInt() > 0 && !breakpoints_.contains(value.toInt())) disabledBreakpointLines_.insert(value.toInt());
+    }
     if (breakpoints_.isEmpty() && version < 3) {
         breakpoints_.insert(breakpointLine_->value(), 0);
     }
@@ -1574,8 +1708,9 @@ void TestDocumentWidget::restoreWorkspaceState(const QByteArray& state) {
     refreshBreakpointTable();
     refreshWatchTable();
     const QStringList resultPageIds{QStringLiteral("parameters"), QStringLiteral("messages"),
-        QStringLiteral("output"), QStringLiteral("errors"), QStringLiteral("debug")};
-    const QList<int> legacyToCurrent{0, 0, 2, 3, 1, 4};
+        QStringLiteral("output"), QStringLiteral("errors"), QStringLiteral("calls"),
+        QStringLiteral("debug")};
+    const QList<int> legacyToCurrent{0, 0, 2, 3, 1, 5};
     const int resultPage = root.contains(QStringLiteral("resultTabId"))
         ? resultPageIds.indexOf(root.value(QStringLiteral("resultTabId")).toString())
         : legacyToCurrent.value(root.value(QStringLiteral("resultTab")).toInt(), 0);
@@ -2077,7 +2212,7 @@ TestInvocation TestDocumentWidget::invocationFromEditor() const {
 }
 
 void TestDocumentWidget::requestObjectAtCursor() {
-    const auto parts = SqlEditor::objectReferenceAt(scriptText(), scriptEditor_->textCursor().position());
+    const auto parts = scriptEditor_->objectReferenceAtPosition(-1, true, true);
     if (!parts.isEmpty()) emit scriptEditor_->objectNavigationRequested(parts);
 }
 
@@ -2101,6 +2236,8 @@ void TestDocumentWidget::executeTest() {
     outputs_->setRowCount(0);
     parameterOutputs_->hide();
     errors_->setRowCount(0);
+    routineCalls_->setRowCount(0);
+    routineCallStatus_->setText(QStringLiteral("正在执行，完成后读取本次调用链路。"));
     lastHandledTestError_.clear();
     scriptOutput_->clear();
     messages_->appendPlainText(
@@ -2112,6 +2249,7 @@ void TestDocumentWidget::executeTest() {
 }
 
 void TestDocumentWidget::applyResult(const TestExecutionResult& result) {
+    showRoutineCalls(result);
     const bool notifyCompletion = executionSoundPending_ && !executionSoundCancelled_;
     executionSoundPending_ = false;
     setTransactionState(result.transactionState);
@@ -2200,6 +2338,34 @@ void TestDocumentWidget::activateErrorFrame(int row) {
     if (value.isValid()) emit errorFrameActivated(value.value<RuntimeErrorFrame>());
 }
 
+void TestDocumentWidget::showRoutineCalls(const TestExecutionResult& result) {
+    routineCallStatus_->setText(result.routineCallStatus.isEmpty()
+        ? QStringLiteral("暂无调用记录。使用“执行”运行 Test 脚本后可查看。")
+        : result.routineCallStatus);
+    routineCalls_->setRowCount(0);
+    routineCalls_->setRowCount(result.routineCalls.size());
+    for (int row = 0; row < result.routineCalls.size(); ++row) {
+        const TestRoutineCall& call = result.routineCalls.at(row);
+        const QString caller = call.caller == QStringLiteral("$$STUB")
+            ? QStringLiteral("测试脚本") : call.caller;
+        const QStringList cells{call.level, caller, call.method, call.instructionOffset,
+            call.count, call.elapsedMs};
+        for (int column = 0; column < cells.size(); ++column) {
+            const QString& value = cells.at(column);
+            auto* item = new QTableWidgetItem(value);
+            item->setToolTip(value);
+            if (column == 1 || column == 2) {
+                const QStringList reference = SqlEditor::objectReferenceAt(value, 0);
+                if (reference.size() >= 2 && reference.join(QLatin1Char('.')) == value) {
+                    item->setData(Qt::UserRole, reference);
+                    item->setToolTip(value + QStringLiteral("\n双击或按 Enter 打开程序对象"));
+                }
+            }
+            routineCalls_->setItem(row, column, item);
+        }
+    }
+}
+
 void TestDocumentWidget::setTransactionState(TestTransactionState state) {
     transactionState_ = state;
     transactionStateLabel_->setText(
@@ -2222,7 +2388,7 @@ bool TestDocumentWidget::confirmExecution(const ProgramTarget& target) const {
                        "程序内部可能执行 DML、DDL 或提交事务。是否继续？")
             .arg(profile_.name, profile_.user, targetName),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("执行程序测试"), QStringLiteral("取消测试")) == QMessageBox::Yes;
+            QStringLiteral("执行"), QStringLiteral("取消")) == QMessageBox::Yes;
 }
 
 QString TestDocumentWidget::findDmdbg(const QString& applicationDirectory) {
@@ -2250,6 +2416,7 @@ void TestDocumentWidget::beginDebugging() {
     pendingDebugRun_ = true;
     pendingEntryBreakpoint_ = breakpoints_.isEmpty();
     entryBreakpointNumber_ = 0;
+    queuedDebugAction_ = DebugAction::None;
     if (auto* page = findChild<QWidget*>(QStringLiteral("testDebugPage")))
         resultTabs_->setCurrentWidget(page);
     const auto sizes = splitter_->sizes();
@@ -2316,6 +2483,7 @@ void TestDocumentWidget::configureDmdbgTarget() {
 
 void TestDocumentWidget::addBreakpoint(int line) {
     if (line <= 0 || breakpoints_.contains(line)) return;
+    disabledBreakpointLines_.remove(line);
     breakpoints_.insert(line, 0);
     assetModified_ = true;
     refreshBreakpointTable();
@@ -2325,7 +2493,11 @@ void TestDocumentWidget::addBreakpoint(int line) {
 void TestDocumentWidget::removeSelectedBreakpoint() {
     const int row = breakpointTable_->currentRow();
     if (row < 0 || breakpointTable_->item(row, 4) == nullptr) return;
-    const int line = breakpointTable_->item(row, 4)->text().toInt();
+    removeBreakpoint(breakpointTable_->item(row, 4)->text().toInt());
+}
+
+void TestDocumentWidget::removeBreakpoint(int line) {
+    disabledBreakpointLines_.remove(line);
     const int number = breakpoints_.take(line);
     if (number > 0) {
         deletedBreakpointLines_.insert(number, line);
@@ -2338,10 +2510,18 @@ void TestDocumentWidget::removeSelectedBreakpoint() {
 }
 
 void TestDocumentWidget::refreshBreakpointTable() {
+    const QSignalBlocker blocker(breakpointTable_);
     breakpointTable_->setUpdatesEnabled(false);
-    breakpointTable_->setRowCount(breakpoints_.size());
+    QSet<int> markers;
+    if (!generatedScriptMatchesEditor()) {
+        for (auto it = breakpoints_.cbegin(); it != breakpoints_.cend(); ++it) markers.insert(it.key());
+    }
+    scriptEditor_->setBreakpointLines(markers);
+    auto displayed = breakpoints_;
+    for (int line : disabledBreakpointLines_) displayed.insert(line, 0);
+    breakpointTable_->setRowCount(displayed.size());
     int row = 0;
-    for (auto iterator = breakpoints_.cbegin(); iterator != breakpoints_.cend();
+    for (auto iterator = displayed.cbegin(); iterator != displayed.cend();
             ++iterator, ++row) {
         const int targetIndex = targetCombo_->currentIndex();
         const ProgramTarget* target = generatedScriptMatchesEditor()
@@ -2352,7 +2532,8 @@ void TestDocumentWidget::refreshBreakpointTable() {
                                              : target->packageName + QLatin1Char('.')
                                                    + target->routineName);
         const QStringList cells{
-            failedBreakpointDeletes_.contains(iterator.key()) ? QStringLiteral("删除失败，仍生效")
+            disabledBreakpointLines_.contains(iterator.key()) ? QStringLiteral("已停用")
+                : failedBreakpointDeletes_.contains(iterator.key()) ? QStringLiteral("删除失败，仍生效")
                 : iterator.value() > 0 ? QStringLiteral("已同步")
                 : iterator.value() < 0 ? QStringLiteral("同步失败，请移除后重试")
                                        : QStringLiteral("待同步"),
@@ -2363,6 +2544,10 @@ void TestDocumentWidget::refreshBreakpointTable() {
         for (int column = 0; column < cells.size(); ++column) {
             auto* item = new QTableWidgetItem(cells.at(column));
             item->setToolTip(cells.at(column));
+            if (column == 0) {
+                item->setData(Qt::UserRole, iterator.key());
+                item->setCheckState(disabledBreakpointLines_.contains(iterator.key()) ? Qt::Unchecked : Qt::Checked);
+            }
             breakpointTable_->setItem(row, column, item);
         }
     }
@@ -2475,15 +2660,32 @@ void TestDocumentWidget::updateWatchValue(const QString& expression, const QStri
 
 void TestDocumentWidget::handleDmdbgCommandFailure(
     const QString& command, const QString& detail) {
+    tracingPackage_ = false;
     pendingDebugRun_ = false;
     pendingEntryBreakpoint_ = false;
     entryBreakpointNumber_ = 0;
+    if (dmdbg_->runtimeState() == DmdbgRuntimeState::Initial) dmdbgConfigured_ = false;
     messages_->appendPlainText(QStringLiteral("dmdbg %1：%2").arg(command, detail));
     if (dmdbgSetupStage_ != DmdbgSetupStage::None) {
         dmdbgSetupStage_ = DmdbgSetupStage::None;
         pendingDmdbgSql_.clear();
         dmdbgConfigured_ = false;
         messages_->appendPlainText(QStringLiteral("调试初始化失败，未执行用户程序；请重新设置调试目标。"));
+        showDebugMessages();
+        updateActions();
+        return;
+    }
+    if ((command == QStringLiteral("B") || command == QStringLiteral("INFO B")
+            || command == QStringLiteral("D")) && dmdbg_->runtimeState() == DmdbgRuntimeState::Initial
+            && detail.contains(QStringLiteral("Please input the debug statement."), Qt::CaseInsensitive)) {
+        pendingBreakpointLines_.clear();
+        pendingBreakpointDeletes_.clear();
+        deletedBreakpointLines_.clear();
+        failedBreakpointDeletes_.clear();
+        activeBreakpointDelete_ = 0;
+        for (auto it = breakpoints_.begin(); it != breakpoints_.end(); ++it) it.value() = 0;
+        refreshBreakpointTable();
+        messages_->appendPlainText(QStringLiteral("dmdbg 当前没有调试目标。已保留本地断点，重新设置目标后会再次同步。"));
         showDebugMessages();
         updateActions();
         return;
@@ -2500,16 +2702,23 @@ void TestDocumentWidget::handleDmdbgCommandFailure(
         }
         pendingBreakpointLines_.clear();
         refreshBreakpointTable();
-        QTimer::singleShot(0, this, &TestDocumentWidget::synchronizePendingBreakpoints);
+        QTimer::singleShot(0, this, [this] {
+            synchronizePendingBreakpoints();
+            dispatchQueuedDebugAction();
+        });
     } else if (command == QStringLiteral("D")) {
         const int line = deletedBreakpointLines_.take(activeBreakpointDelete_);
         if (line > 0) {
+            disabledBreakpointLines_.remove(line);
             breakpoints_.insert(line, activeBreakpointDelete_);
             failedBreakpointDeletes_.insert(line);
         }
         activeBreakpointDelete_ = 0;
         refreshBreakpointTable();
-        QTimer::singleShot(0, this, &TestDocumentWidget::synchronizePendingBreakpoints);
+        QTimer::singleShot(0, this, [this] {
+            synchronizePendingBreakpoints();
+            if (dmdbgPaused_ && dmdbg_->isReady()) refreshDebugViews();
+        });
     } else if (command == QStringLiteral("SQL")) {
         dmdbgConfigured_ = false;
     }
@@ -2528,20 +2737,133 @@ void TestDocumentWidget::showDebugMessages() {
         splitter_->setSizes(boundedResultSizes(sizes.at(0), 180));
 }
 
+bool TestDocumentWidget::canQueueDebugAction() const {
+    if (!dmdbgPaused_ || dmdbg_->runtimeState() != DmdbgRuntimeState::Debugging
+            || tracingPackage_ || queuedDebugAction_ != DebugAction::None) return false;
+    if (dmdbg_->isReady()) return true;
+    if (dmdbg_->state() != DmdbgProcessState::WaitingResponse) return false;
+    const QString command = dmdbg_->pendingCommand();
+    return command == QStringLiteral("BT") || command == QStringLiteral("P")
+        || command == QStringLiteral("D") || command == QStringLiteral("INFO B");
+}
+
+void TestDocumentWidget::requestDebugAction(DebugAction action) {
+    if (!canQueueDebugAction()) return;
+    queuedDebugAction_ = action;
+    if (!dispatchQueuedDebugAction()) updateActions();
+}
+
+bool TestDocumentWidget::dispatchQueuedDebugAction() {
+    if (!dmdbg_->isReady() || !dmdbgPaused_ || dmdbg_->runtimeState() != DmdbgRuntimeState::Debugging
+            || queuedDebugAction_ == DebugAction::None) return false;
+    // A queued step owns the next command boundary. Remaining variable reads
+    // are refreshed after the next pause, never sent alongside an execution command.
+    pendingWatchExpressions_.clear();
+    activeWatchExpression_.clear();
+    switch (std::exchange(queuedDebugAction_, DebugAction::None)) {
+    case DebugAction::Continue: continueToBreakpoint(); break;
+    case DebugAction::StepInto: dmdbg_->stepInto(); break;
+    case DebugAction::StepOver: dmdbg_->stepOver(); break;
+    case DebugAction::StepOut: dmdbg_->stepOut(); break;
+    case DebugAction::None: return false;
+    }
+    updateActions();
+    return true;
+}
+
+void TestDocumentWidget::continueToBreakpoint() {
+    if (!dmdbg_->isReady() || !dmdbgPaused_) return;
+    int sourceLine = 0;
+    if (!packageBreakpointLookup_ || packageBreakpointLookup_({}, sourceLine) == PackageBreakpoint::None) {
+        dmdbg_->continueExecution();
+        return;
+    }
+    if (!dmdbgCapabilities_.stepInto) {
+        messages_->appendPlainText(QStringLiteral("当前 dmdbg 未提供单步进入，无法跟踪包体行断点。"));
+        showDebugMessages();
+        return;
+    }
+    tracingPackage_ = true;
+    messages_->appendPlainText(QStringLiteral("正在逐步执行至包体行断点，可随时结束调试。"));
+    dmdbg_->stepInto();
+}
+
+bool TestDocumentWidget::advanceToPackageBreakpoint(const DmdbgFrameInfo& location) {
+    const bool anonymous = location.method.compare(QStringLiteral("@dbg_main"), Qt::CaseInsensitive) == 0;
+    if (location.line <= 0 || location.method.isEmpty() || (location.schema.isEmpty() && !anonymous)) {
+        tracingPackage_ = false;
+        messages_->appendPlainText(QStringLiteral("调试器未返回当前源码位置，已保留暂停状态。"));
+        showDebugMessages();
+        return false;
+    }
+    int sourceLine = 0;
+    const auto match = packageBreakpointLookup_(location, sourceLine);
+    if (match == PackageBreakpoint::Pending) {
+        dmdbg_->stepInto();
+        return true;
+    }
+    tracingPackage_ = false;
+    if (match == PackageBreakpoint::Hit) {
+        messages_->appendPlainText(QStringLiteral("命中包体断点 %1.%2，第 %3 行。")
+            .arg(location.schema, location.method).arg(sourceLine));
+        emit packageBreakpointReached(location.schema, location.method.section(QLatin1Char('.'), 0, 0), sourceLine);
+    } else if (match == PackageBreakpoint::Unmapped) {
+        messages_->appendPlainText(QStringLiteral("当前调试行与打开的包体源码无法对应，已暂停。请核对服务器源码和调用栈。"));
+        showDebugMessages();
+    } else {
+        messages_->appendPlainText(QStringLiteral("包体行断点已移除，已保留暂停状态。"));
+    }
+    return false;
+}
+
+void TestDocumentWidget::presentDebugLocation(const DmdbgFrameInfo& location) {
+    displayedDebugLocation_ = location;
+    const bool inScript = location.method.isEmpty()
+        || location.method.compare(QStringLiteral("@dbg_main"), Qt::CaseInsensitive) == 0;
+    scriptEditor_->setDebugLine(inScript ? location.line : 0);
+    if (inScript && location.line > 0) {
+        const auto block = scriptEditor_->document()->findBlockByNumber(location.line - 1);
+        if (block.isValid()) {
+            scriptEditor_->setTextCursor(QTextCursor(block));
+            scriptEditor_->ensureCursorVisible();
+        }
+    }
+    const bool showSource = location.line > 0 && !inScript && !location.schema.isEmpty();
+    if (showSource) {
+        debugSourceLocation_->setText(QStringLiteral("%1.%2 · 第 %3 行")
+            .arg(location.schema, location.method).arg(location.line));
+        debugSourceText_->setPlainText(location.sourceText);
+    } else {
+        debugSourceLocation_->clear();
+        debugSourceText_->clear();
+    }
+    debugSourcePane_->setVisible(showSource);
+}
+
 void TestDocumentWidget::showDebugLocation(const DmdbgFrameInfo& location) {
     if (location.line <= 0) return;
     if (location.method.isEmpty()
             || location.method.compare(QStringLiteral("@dbg_main"), Qt::CaseInsensitive) == 0) {
-        scriptEditor_->setDebugLine(location.line);
+        presentDebugLocation(location);
         return;
     }
     scriptEditor_->setDebugLine(0);
     if (location.schema.isEmpty()) return;
+    if (packageBreakpointLookup_) {
+        int sourceLine = 0;
+        const auto match = packageBreakpointLookup_(location, sourceLine);
+        if (match == PackageBreakpoint::Hit) {
+            emit packageBreakpointReached(location.schema, location.method.section(QLatin1Char('.'), 0, 0), sourceLine);
+            return;
+        }
+        if (match == PackageBreakpoint::Unmapped) return;
+    }
     RuntimeErrorFrame frame;
     frame.schema = location.schema;
     frame.objectName = location.method.section(QLatin1Char('.'), 0, 0);
     frame.line = location.line;
     frame.message = QStringLiteral("dmdbg 当前暂停位置");
+    frame.debugPause = true;
     if (location.method.contains(QLatin1Char('.'))) {
         frame.objectType = QStringLiteral("PACKAGE BODY");
     } else {
@@ -2562,6 +2884,7 @@ void TestDocumentWidget::showDebugLocation(const DmdbgFrameInfo& location) {
 
 void TestDocumentWidget::refreshDebugViews() {
     if (!dmdbg_->isReady() || !dmdbgPaused_) return;
+    if (dispatchQueuedDebugAction()) return;
     pendingWatchExpressions_ = watches_.keys();
     activeWatchExpression_.clear();
     if (dmdbgCapabilities_.stack) {
@@ -2572,6 +2895,7 @@ void TestDocumentWidget::refreshDebugViews() {
 }
 
 void TestDocumentWidget::requestNextWatch() {
+    if (dispatchQueuedDebugAction()) return;
     if (!dmdbg_->isReady() || !dmdbgPaused_ || !dmdbgCapabilities_.variables
             || pendingWatchExpressions_.isEmpty()) {
         activeWatchExpression_.clear();
@@ -2598,7 +2922,7 @@ void TestDocumentWidget::appendDmdbgResponse(
     QString visible = response;
     visible.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     visible.remove(QRegularExpression(
-        QStringLiteral(R"((?:^|\n)[ \t]*DBG>[ \t]*$)")));
+        QStringLiteral(R"((?:^|\n|(?<=\}))[ \t]*DBG>[ \t\r\n]*$)")));
     visible = visible.trimmed();
     if (command == QStringLiteral("RUN") && dmdbgSetupStage_ == DmdbgSetupStage::OutputRun) {
         if (dmdbg_->runtimeState() != DmdbgRuntimeState::Finished) {
@@ -2622,11 +2946,17 @@ void TestDocumentWidget::appendDmdbgResponse(
         pendingDmdbgSql_.clear();
         dmdbgConfigured_ = true;
         dmdbgPaused_ = false;
-        messages_->appendPlainText(QStringLiteral("dmdbg 调试目标已设置。"));
+        messages_->appendPlainText(QStringLiteral("dmdbg 已返回目标 SQL 的命令提示符，等待断点确认。"));
         synchronizePendingBreakpoints();
     } else if (command == QStringLiteral("BT")) {
         const QVector<DmdbgFrameInfo> frames = DmdbgProtocol::parseStack(visible);
-        if (!frames.isEmpty()) showDebugLocation(frames.first());
+        const auto top = std::find_if(frames.cbegin(), frames.cend(),
+            [](const DmdbgFrameInfo& value) { return value.index == 0; });
+        if (tracingPackage_ && advanceToPackageBreakpoint(top == frames.cend() ? DmdbgFrameInfo{} : *top)) return;
+        auto active = std::find_if(frames.cbegin(), frames.cend(),
+            [this](const DmdbgFrameInfo& value) { return value.index == activeDebugFrame_; });
+        if (active == frames.cend()) active = top;
+        if (active != frames.cend()) presentDebugLocation(*active);
         stackTable_->setRowCount(frames.size());
         for (int row = 0; row < frames.size(); ++row) {
             const DmdbgFrameInfo& frame = frames.at(row);
@@ -2637,6 +2967,7 @@ void TestDocumentWidget::appendDmdbgResponse(
                 item->setToolTip(cells.at(column));
                 stackTable_->setItem(row, column, item);
             }
+            if (active != frames.cend() && active->index == frame.index) stackTable_->selectRow(row);
         }
         requestNextWatch();
     } else if (command == QStringLiteral("P")) {
@@ -2652,10 +2983,41 @@ void TestDocumentWidget::appendDmdbgResponse(
             deferredEntryBreakpoint_ = DmdbgProtocol::isDeferredBreakpoint(visible);
             if (!visible.isEmpty()) messages_->appendPlainText(
                 QStringLiteral("dmdbg 入口断点：\n%1").arg(visible));
+            if (!generatedScriptMatchesEditor() && !dmdbg_->hasVerifiedBreakpointList()) {
+                entryBreakpointNumber_ = DmdbgProtocol::anonymousEntryBreakpoint(visible);
+                if (entryBreakpointNumber_ > 0) {
+                    pendingEntryBreakpoint_ = false;
+                    runPendingDebug();
+                    return;
+                }
+            }
+        }
+        if (command == QStringLiteral("B") && !pendingEntryBreakpoint_
+                && pendingBreakpointLines_.size() == 1 && !generatedScriptMatchesEditor()
+                && !dmdbg_->hasVerifiedBreakpointList()) {
+            int actualLine = 0;
+            const int number = DmdbgProtocol::anonymousEntryBreakpoint(visible, &actualLine);
+            if (number > 0 && actualLine == pendingBreakpointLines_.first()
+                    && breakpoints_.contains(actualLine)) {
+                pendingBreakpointLines_.clear();
+                breakpoints_[actualLine] = number;
+                refreshBreakpointTable();
+                synchronizePendingBreakpoints();
+                dispatchQueuedDebugAction();
+                updateActions();
+                return;
+            }
         }
         if (command == QStringLiteral("D")) {
-            deletedBreakpointLines_.remove(activeBreakpointDelete_);
-            activeBreakpointDelete_ = 0;
+            const int number = std::exchange(activeBreakpointDelete_, 0);
+            if (number > 0 && !deletedBreakpointLines_.remove(number)) {
+                // Only the transient entry breakpoint uses D without a local line.
+                // Its acknowledged deletion does not need a breakpoint list refresh.
+                synchronizePendingBreakpoints();
+                refreshDebugViews();
+                updateActions();
+                return;
+            }
         }
         dmdbg_->requestBreakpoints();
     } else if (command == QStringLiteral("INFO B")) {
@@ -2705,25 +3067,64 @@ void TestDocumentWidget::appendDmdbgResponse(
             if (!currentTarget) {
                 messages_->appendPlainText(QStringLiteral(
                     "服务器断点 #%1（%2.%3.%4，第 %5 行）的对象归属未确认，未映射到当前脚本。"
-                    "该断点可能仍生效，请使用“结束调试”停止目标后重新设置。")
+                    "该断点可能仍生效，请使用“结束”停止目标后重新设置。")
                     .arg(value.number).arg(value.schema, value.packageName, value.method).arg(value.line));
                 continue;
             }
             if (!breakpoints_.contains(value.line)) {
                 messages_->appendPlainText(QStringLiteral(
                     "服务器返回当前目标的实际断点 #%1，第 %2 行；已保留在断点列表中，可选择并移除。"
-                    "未确认的请求行仍标记为同步失败。")
+                    "以服务器返回的行号为准。")
                     .arg(value.number).arg(value.line));
             }
+            disabledBreakpointLines_.remove(value.line);
             breakpoints_[value.line] = value.number;
+        }
+        // dmdbg moves a breakpoint on a standalone BEGIN to the next executable line.
+        // Coalesce only when INFO B confirms that line in this anonymous block.
+        if (!target && pendingBreakpointLines_.size() == 1) {
+            const int requested = pendingBreakpointLines_.first();
+            auto block = scriptEditor_->document()->findBlockByNumber(requested - 1);
+            if (breakpoints_.value(requested) < 0 && block.isValid()
+                    && block.text().trimmed().compare(QStringLiteral("BEGIN"), Qt::CaseInsensitive) == 0) {
+                block = block.next();
+                while (block.isValid() && block.text().trimmed().isEmpty()) block = block.next();
+                const int actual = block.blockNumber() + 1;
+                if (block.isValid() && breakpoints_.value(actual) > 0) {
+                    breakpoints_.remove(requested);
+                    assetModified_ = true;
+                    messages_->appendPlainText(QStringLiteral("第 %1 行 BEGIN 的断点已合并到第 %2 行，服务器编号 #%3。")
+                        .arg(requested).arg(actual).arg(breakpoints_.value(actual)));
+                }
+            }
         }
         pendingBreakpointLines_.clear();
         refreshBreakpointTable();
         synchronizePendingBreakpoints();
         if (dmdbgPaused_ && dmdbg_->isReady()) refreshDebugViews();
     } else if (command == QStringLiteral("UP") || command == QStringLiteral("DOWN")) {
+        const auto frames = DmdbgProtocol::parseStack(visible);
+        if (!frames.isEmpty()) activeDebugFrame_ = frames.first().index;
         refreshDebugViews();
     } else {
+        if (tracingPackage_) {
+            if (dmdbg_->runtimeState() == DmdbgRuntimeState::Debugging) {
+                const auto location = DmdbgProtocol::parsePausedLocation(visible);
+                static const QRegularExpression nativeStop(QStringLiteral(R"((?:^|\n)\s*Breakpoint\s+\d+\s*,)"),
+                    QRegularExpression::CaseInsensitiveOption);
+                if (nativeStop.match(visible).hasMatch()) tracingPackage_ = false;
+                else if (location.schema.isEmpty()
+                        && location.method.compare(QStringLiteral("@dbg_main"), Qt::CaseInsensitive) != 0
+                        && dmdbgCapabilities_.stack) {
+                    dmdbg_->requestStack();
+                    return;
+                } else if (advanceToPackageBreakpoint(location)) return;
+            } else {
+                tracingPackage_ = false;
+                if (dmdbg_->runtimeState() == DmdbgRuntimeState::Finished)
+                    messages_->appendPlainText(QStringLiteral("本次执行已结束，未命中包体行断点。"));
+            }
+        }
         if (!visible.isEmpty()) {
             messages_->appendPlainText(QStringLiteral("dmdbg %1：\n%2")
                 .arg(command, visible));
@@ -2733,12 +3134,26 @@ void TestDocumentWidget::appendDmdbgResponse(
                 "dmdbg 执行响应无法归类：运行和单步已禁用。请结束调试并复核目标状态。"));
         }
         if (dmdbg_->runtimeState() == DmdbgRuntimeState::Debugging) {
-            showDebugLocation(DmdbgProtocol::parsePausedLocation(visible));
+            activeDebugFrame_ = 0;
+            const auto location = DmdbgProtocol::parsePausedLocation(visible);
+            if (location.line > 0) {
+                presentDebugLocation(location);
+                if (!location.schema.isEmpty()
+                        && (command == QStringLiteral("S") || command == QStringLiteral("NEXT")
+                            || command == QStringLiteral("FINISH"))) showDebugLocation(location);
+            }
+            if (command == QStringLiteral("RUN")) {
+                resultTabs_->setCurrentWidget(debugTabs_->parentWidget());
+                debugTabs_->setCurrentIndex(0);
+                deferredEntryBreakpoint_ = false;
+            }
             if (entryBreakpointNumber_ > 0) {
                 pendingBreakpointDeletes_.append(std::exchange(entryBreakpointNumber_, 0));
                 synchronizePendingBreakpoints();
             } else refreshDebugViews();
         } else if (dmdbg_->runtimeState() == DmdbgRuntimeState::Finished) {
+            presentDebugLocation({});
+            messages_->appendPlainText(QStringLiteral("本次调试执行已结束。可重新开始或结束调试会话。"));
             showDebugMessages();
         }
     }
@@ -2785,6 +3200,87 @@ void TestDocumentWidget::updateActions() {
     emit statusChanged();
 }
 
+bool TestDocumentWidget::debugSessionActive() const {
+    return dmdbg_ && dmdbg_->state() != DmdbgProcessState::Stopped
+        && dmdbg_->state() != DmdbgProcessState::Failed;
+}
+
+void TestDocumentWidget::showBreakpointList() {
+    resultTabs_->setCurrentWidget(debugTabs_->parentWidget());
+    debugTabs_->setCurrentIndex(2);
+    const auto sizes = splitter_->sizes();
+    if (sizes.size() > 1 && sizes.at(1) <= 48)
+        splitter_->setSizes(boundedResultSizes(sizes.at(0), 180));
+}
+
+void TestDocumentWidget::populateSourceDebugToolbar(QToolBar* toolbar) {
+    const QList<QPushButton*> buttons{startDmdbg_, continueDebug_, stepOver_, stepInto_, stepOut_, stopDebug_};
+    QList<QPushButton*> sourceButtons;
+    for (auto* button : buttons) {
+        auto* sourceButton = new QPushButton(button->text(), toolbar);
+        sourceButton->setProperty("role", button->property("role"));
+        sourceButton->setShortcut(button->shortcut());
+        toolbar->addWidget(sourceButton);
+        sourceButtons.append(sourceButton);
+        connect(sourceButton, &QPushButton::clicked, button, &QPushButton::click);
+    }
+    toolbar->addSeparator();
+    auto* stack = new QComboBox(toolbar);
+    stack->setAccessibleName(QStringLiteral("调用链"));
+    stack->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    stack->setMinimumContentsLength(12);
+    toolbar->addWidget(stack);
+    connect(stack, &QComboBox::activated, this, [this](int index) {
+        const int row = index - 1;
+        if (!dmdbgPaused_ || row < 0 || row >= stackTable_->rowCount()) return;
+        DmdbgFrameInfo location;
+        location.schema = stackTable_->item(row, 1)->text();
+        location.method = stackTable_->item(row, 2)->text();
+        location.line = stackTable_->item(row, 4)->text().toInt();
+        location.sourceText = stackTable_->item(row, 5)->text();
+        showDebugLocation(location);
+        if (location.method.isEmpty()
+                || location.method.compare(QStringLiteral("@dbg_main"), Qt::CaseInsensitive) == 0)
+            emit sourceDebugReturnRequested();
+    });
+    toolbar->addAction(QStringLiteral("回到 Test"), this, &TestDocumentWidget::sourceDebugReturnRequested);
+    auto* status = new QLabel(toolbar);
+    toolbar->addWidget(status);
+    const auto sync = [this, toolbar, buttons, sourceButtons, status, stack] {
+        for (qsizetype i = 0; i < sourceButtons.size(); ++i) {
+            auto* source = sourceButtons[i];
+            const auto* original = buttons[i];
+            source->setEnabled(original->isEnabled());
+            source->setToolTip(original->toolTip());
+            source->setAccessibleDescription(original->accessibleDescription());
+            const auto queued = original->property("queuedAction");
+            const auto finish = original->property("debugFinishPending");
+            if (source->property("queuedAction") != queued
+                    || source->property("debugFinishPending") != finish) {
+                source->setProperty("queuedAction", queued);
+                source->setProperty("debugFinishPending", finish);
+                source->style()->unpolish(source);
+                source->style()->polish(source);
+                source->update();
+            }
+        }
+        const QSignalBlocker blocker(stack);
+        stack->clear();
+        stack->addItem(QStringLiteral("调用链"));
+        for (int row = 0; dmdbgPaused_ && row < stackTable_->rowCount(); ++row) {
+            stack->addItem(QStringLiteral("%1 %2.%3 · %4")
+                .arg(stackTable_->item(row, 0)->text(), stackTable_->item(row, 1)->text(),
+                    stackTable_->item(row, 2)->text(), stackTable_->item(row, 4)->text()));
+        }
+        stack->setEnabled(stack->count() > 1);
+        status->setText(debugStatus_->text());
+        toolbar->setVisible(debugSessionActive());
+    };
+    connect(this, &TestDocumentWidget::debugControlsChanged, toolbar, sync);
+    connect(this, &QObject::destroyed, toolbar, &QWidget::hide);
+    sync();
+}
+
 void TestDocumentWidget::updateDebugActions() {
     updateParameterLock();
     if (dmdbg_ == nullptr) return;
@@ -2795,10 +3291,6 @@ void TestDocumentWidget::updateDebugActions() {
     const bool scriptMatchesTarget = !scriptText().trimmed().isEmpty();
     const bool pathAvailable = !dmdbgPath_.isEmpty()
         && QFileInfo(dmdbgPath_).isExecutable();
-    startDmdbg_->setText(QStringLiteral("开始调试"));
-    startDmdbg_->setEnabled(!profile_.readOnly && !busy_ && !pendingDebugRun_ && scriptMatchesTarget
-        && ((stopped && connected_ && pathAvailable)
-        || (ready && !dmdbgConfigured_)));
     if (!scriptMatchesTarget) {
         startDmdbg_->setToolTip(QStringLiteral("请先输入要调试的 Test Script。"));
     } else if (!pathAvailable) {
@@ -2809,13 +3301,48 @@ void TestDocumentWidget::updateDebugActions() {
     }
     runDebug_->setEnabled(!profile_.readOnly && !busy_ && !pendingDebugRun_ && !debugRunConfirmationPending_
         && connected_ && scriptMatchesTarget && ((stopped && pathAvailable) || (ready && !dmdbgPaused_ && dmdbgCapabilities_.start
-        && (runtimeState == DmdbgRuntimeState::Waiting || runtimeState == DmdbgRuntimeState::Finished))));
-    continueDebug_->setEnabled(
-        ready && dmdbgPaused_ && dmdbgCapabilities_.continueExecution);
-    stepInto_->setEnabled(ready && dmdbgPaused_ && dmdbgCapabilities_.stepInto);
-    stepOver_->setEnabled(ready && dmdbgPaused_ && dmdbgCapabilities_.stepOver);
-    stepOut_->setEnabled(ready && dmdbgPaused_ && dmdbgCapabilities_.stepOut);
-    stopDebug_->setEnabled(!stopped);
+        && (runtimeState == DmdbgRuntimeState::Initial || runtimeState == DmdbgRuntimeState::Waiting
+            || runtimeState == DmdbgRuntimeState::Finished))));
+    startDmdbg_->setEnabled(runDebug_->isEnabled());
+    const bool canStep = canQueueDebugAction();
+    const auto setVisualState = [](QWidget* widget, const char* property, const QVariant& value) {
+        if (widget->property(property) == value) return;
+        widget->setProperty(property, value);
+        widget->style()->unpolish(widget);
+        widget->style()->polish(widget);
+        widget->update();
+    };
+    const QString pendingCommand = dmdbg_->pendingCommand();
+    QString queuedActionText;
+    const auto updateStep = [&](QPushButton* button, DebugAction action, bool supported, const QString& help) {
+        const bool queued = queuedDebugAction_ == action;
+        button->setEnabled(canStep && supported);
+        setVisualState(button, "queuedAction", queued);
+        if (queued) queuedActionText = button->text();
+        QString detail;
+        if (queued) detail = QStringLiteral("已排队，等待 %1 回执").arg(pendingCommand);
+        else if (queuedDebugAction_ != DebugAction::None) detail = QStringLiteral("已排队一项操作");
+        else if (canStep && !ready) detail = QStringLiteral("可排队，收到 %1 回执后执行").arg(pendingCommand);
+        else if (!supported) detail = QStringLiteral("当前调试器未声明此命令");
+        else if (!canStep) detail = QStringLiteral("等待调试器暂停并允许单步");
+        button->setToolTip(detail.isEmpty() ? help : help + QLatin1Char('\n') + detail);
+        button->setAccessibleDescription(button->toolTip());
+    };
+    updateStep(continueDebug_, DebugAction::Continue, dmdbgCapabilities_.continueExecution,
+        QStringLiteral("继续运行到下一个断点（F5）"));
+    updateStep(stepInto_, DebugAction::StepInto, dmdbgCapabilities_.stepInto,
+        QStringLiteral("进入当前调用（F6）"));
+    updateStep(stepOver_, DebugAction::StepOver, dmdbgCapabilities_.stepOver,
+        QStringLiteral("步过当前语句，调用执行完后停在当前层（F7）"));
+    updateStep(stepOut_, DebugAction::StepOut, dmdbgCapabilities_.stepOut,
+        QStringLiteral("返回调用者，在当前调用结束时暂停"));
+    const bool actionsEnabled = canStep && (dmdbgCapabilities_.continueExecution
+        || dmdbgCapabilities_.stepInto || dmdbgCapabilities_.stepOver || dmdbgCapabilities_.stepOut);
+    stopDebug_->setEnabled(!stopped && state != DmdbgProcessState::Stopping
+        && state != DmdbgProcessState::Failed);
+    const bool finishPending = ready && runtimeState == DmdbgRuntimeState::Finished;
+    setVisualState(stopDebug_, "debugFinishPending", finishPending);
+    finishDebugFromMessages_->setVisible(finishPending);
     const auto showDebugControl = [](QPushButton* button, bool visible) {
         auto* toolbar = qobject_cast<QToolBar*>(button->parentWidget());
         if (toolbar != nullptr) {
@@ -2829,30 +3356,56 @@ void TestDocumentWidget::updateDebugActions() {
         }
         button->setVisible(visible);
     };
-    showDebugControl(startDmdbg_, stopped || !dmdbgConfigured_);
+    showDebugControl(startDmdbg_, stopped || !dmdbgConfigured_ || runDebug_->isEnabled());
     showDebugControl(continueDebug_, !stopped && dmdbgCapabilities_.continueExecution);
-    showDebugControl(stepInto_, !stopped && dmdbgCapabilities_.stepInto);
-    showDebugControl(stepOver_, !stopped && dmdbgCapabilities_.stepOver);
-    showDebugControl(stepOut_, !stopped && dmdbgCapabilities_.stepOut);
+    showDebugControl(stepInto_, !stopped);
+    showDebugControl(stepOver_, !stopped);
+    showDebugControl(stepOut_, !stopped);
     showDebugControl(stopDebug_, !stopped);
-    debugStatus_->setText(stopped
+    const bool failed = state == DmdbgProcessState::Failed || (stopped && !debugSessionError_.isEmpty());
+    const bool paused = dmdbgPaused_ && runtimeState == DmdbgRuntimeState::Debugging;
+    const bool waiting = state == DmdbgProcessState::WaitingResponse;
+    debugStatus_->setText(failed ? QStringLiteral("调试会话异常，请查看消息")
+        : state == DmdbgProcessState::Stopping ? QStringLiteral("正在结束调试…")
+        : stopped
         ? (pendingDebugRun_ ? QStringLiteral("正在准备调试…") : pathAvailable
             ? QStringLiteral("内置调试器就绪") : QStringLiteral("内置调试器缺失"))
         : dmdbgSetupStage_ != DmdbgSetupStage::None ? QStringLiteral("正在初始化调试输出及目标…")
-        : dmdbgPaused_ ? QStringLiteral("已暂停，可查看调用栈与变量")
-        : runtimeState == DmdbgRuntimeState::Running ? QStringLiteral("正在运行")
-        : ready ? QStringLiteral("调试器就绪") : QStringLiteral("正在与调试器通信…"));
-    debugStatus_->setToolTip(pathAvailable
-        ? QStringLiteral("使用安装包内置调试器：%1\n点击“开始调试”即可，无需配置。")
+        : tracingPackage_ ? QStringLiteral("正在执行至包体行断点…")
+        : paused && !queuedActionText.isEmpty()
+            ? QStringLiteral("已排队「%1」，等待 %2 回执").arg(queuedActionText, pendingCommand)
+        : paused && waiting
+            ? (actionsEnabled ? QStringLiteral("已暂停，可排队操作（%1）") : QStringLiteral("已暂停，等待 %1 回执"))
+                .arg(pendingCommand)
+        : paused && ready ? (actionsEnabled ? QStringLiteral("已暂停，可继续或单步")
+                                            : QStringLiteral("已暂停，当前命令不可用"))
+        : runtimeState == DmdbgRuntimeState::Running && waiting
+            ? QStringLiteral("正在执行 %1，暂停后可操作").arg(pendingCommand)
+        : ready && runtimeState == DmdbgRuntimeState::Unknown
+            ? QStringLiteral("执行回执无法识别，可结束调试")
+        : ready && runtimeState == DmdbgRuntimeState::Waiting && !pendingDebugRun_
+            ? QStringLiteral("目标尚未运行，可点击“开始”")
+        : ready && runtimeState == DmdbgRuntimeState::Finished
+            ? QStringLiteral("本次执行已结束，可重新开始")
+        : ready ? QStringLiteral("调试器就绪")
+        : debugTransportDetail_.isEmpty() ? QStringLiteral("正在与调试器通信…")
+                                         : compactActivityText(debugTransportDetail_));
+    const QString debuggerPathTip = pathAvailable
+        ? QStringLiteral("使用安装包内置调试器：%1\n点击“开始”即可，无需配置。")
             .arg(QDir::toNativeSeparators(dmdbgPath_))
-        : QStringLiteral("未找到可用调试器，请修复或重新安装完整安装包。"));
+        : QStringLiteral("未找到可用调试器，请修复或重新安装完整安装包。");
+    const QString detail = failed ? debugSessionError_ : debugTransportDetail_;
+    debugStatus_->setToolTip(detail.isEmpty() ? debuggerPathTip : detail + QLatin1Char('\n') + debuggerPathTip);
+    setVisualState(debugStatus_, "statusKind", failed ? QStringLiteral("error")
+        : paused && ready ? QStringLiteral("success")
+        : waiting ? QStringLiteral("waiting") : QString());
     addBreakpoint_->setEnabled(scriptMatchesTarget && state != DmdbgProcessState::WaitingResponse
         && !breakpoints_.contains(breakpointLine_->value()));
     const bool canEditBreakpoints = state != DmdbgProcessState::WaitingResponse
         && runtimeState != DmdbgRuntimeState::Running;
     removeBreakpoint_->setEnabled(
         canEditBreakpoints && breakpointTable_->currentRow() >= 0);
-    clearBreakpoints_->setEnabled(canEditBreakpoints && !breakpoints_.isEmpty());
+    clearBreakpoints_->setEnabled(canEditBreakpoints && (!breakpoints_.isEmpty() || !disabledBreakpointLines_.isEmpty()));
     inspectVariable_->setEnabled(!variableName_->text().trimmed().isEmpty());
     removeWatch_->setEnabled(watchTable_->currentRow() >= 0);
     refreshWatches_->setEnabled(
@@ -2861,6 +3414,7 @@ void TestDocumentWidget::updateDebugActions() {
     frameDown_->setEnabled(ready && dmdbgPaused_ && dmdbgCapabilities_.frameNavigation);
     frameUp_->setVisible(!stopped && dmdbgCapabilities_.frameNavigation);
     frameDown_->setVisible(!stopped && dmdbgCapabilities_.frameNavigation);
+    emit debugControlsChanged();
 }
 
 bool TestDocumentWidget::generatedScriptMatchesEditor() const {

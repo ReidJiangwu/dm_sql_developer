@@ -33,6 +33,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 include(cmake/Edition.cmake)
+include(cmake/Scintilla.cmake)
 
 
 find_package(Qt6 6.4 REQUIRED COMPONENTS Concurrent Network Sql Widgets)
@@ -476,6 +477,13 @@ endif()
 option(REID_BUILD_DPI_SMOKE "Build the stage-zero DM DPI smoke probe" ON)
 # File content probes and Lobby archives share bounded raw-Deflate support.
 get_property(reid_local_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(reid_target IN LISTS reid_local_targets)
+    get_target_property(reid_target_sources ${reid_target} SOURCES)
+    if("src/ui/SqlEditor.cpp" IN_LIST reid_target_sources)
+        target_sources(${reid_target} PRIVATE src/ui/ScintillaEditorHost.cpp)
+        target_link_libraries(${reid_target} PRIVATE reid-scintilla comctl32)
+    endif()
+endforeach()
 foreach(reid_target IN LISTS reid_local_targets)
     get_target_property(reid_target_type ${reid_target} TYPE)
     if(reid_target_type STREQUAL "EXECUTABLE"

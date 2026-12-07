@@ -2,6 +2,7 @@ add_executable(stage-zero-performance
     src/StageZeroPerformance.cpp
     ../../src/codeintel/LanguageServerClient.cpp
     ../../src/codeintel/LanguageServerClient.h
+    ../../src/ui/ScintillaEditorHost.cpp
     ../../src/ui/SqlEditor.cpp
     ../../src/ui/SqlEditor.h
     ../../src/ui/Theme.cpp
@@ -9,7 +10,7 @@ add_executable(stage-zero-performance
 )
 
 target_include_directories(stage-zero-performance PRIVATE ../../src/ui)
-target_link_libraries(stage-zero-performance PRIVATE Qt6::Widgets)
+target_link_libraries(stage-zero-performance PRIVATE Qt6::Widgets reid-scintilla comctl32)
 
 if(MSVC)
     target_compile_options(stage-zero-performance PRIVATE /W4)

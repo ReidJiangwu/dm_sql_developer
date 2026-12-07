@@ -7,11 +7,12 @@
 #include "ProgramCompileSupport.h"
 #include <QLockFile>
 #include "../core/CommandScript.h"
+#include "../core/DbaDiagnostics.h"
 #include "ColumnTypeRules.h"
 #include "InvalidObjectAttributes.h"
 
 #include "DpiEndpointRouting.h"
-#include "DpiSqlText.h"
+#include "DpiDiagnostics.h"
 #include "MetadataTextReader.h"
 #include "ObjectDropPlan.h"
 #include "../core/ViewDefinitionSupport.h"
@@ -397,25 +398,7 @@ void MetadataService::requestCancel() {
 
 SessionError MetadataService::diagnostic(sdint2 handleType, dhandle handle,
     QString category, QString recovery) {
-    if (handleType == DSQL_HANDLE_STMT) {
-        const QString encodingError = reid::data::takeSqlEncodingError(handle);
-        if (!encodingError.isEmpty()) {
-            return {QStringLiteral("Encoding"), 0, encodingError,
-                QStringLiteral("在连接高级设置中选择 UTF-8，重新连接后再执行。")};
-        }
-    }
-    sdint4 code = 0;
-    sdint2 length = 0;
-    std::array<char16_t, 4096> message{};
-    const DPIRETURN result = dpi_get_diag_recW(handleType, handle, 1, &code,
-        reinterpret_cast<sdbyte*>(message.data()), static_cast<sdint2>(message.size()), &length);
-    return {std::move(category), code,
-        DSQL_SUCCEEDED(result)
-            ? QString::fromUtf16(message.data(), qBound(0,
-                  static_cast<int>(length / static_cast<sdint2>(sizeof(char16_t))),
-                  static_cast<int>(message.size() - 1)))
-            : QStringLiteral("DPI 未返回详细错误信息。"),
-        std::move(recovery)};
+    return reid::data::readDpiDiagnostic(handleType, handle, std::move(category), std::move(recovery));
 }
 
 void MetadataService::connectToDatabase(
@@ -1208,19 +1191,30 @@ void MetadataService::resolveObjectReference(
                 && left.second.compare(right.second, Qt::CaseInsensitive) == 0;
         }), candidates.end());
 
-    QStringList predicates;
-    for (const auto& candidate : std::as_const(candidates)) {
-        predicates.append(QStringLiteral("(UPPER(OWNER)=UPPER('%1') "
-                                         "AND UPPER(OBJECT_NAME)=UPPER('%2'))")
-            .arg(quotedLiteral(candidate.first), quotedLiteral(candidate.second)));
-    }
-    const QString sql = QStringLiteral(
-        "SELECT OWNER, OBJECT_NAME, OBJECT_TYPE, STATUS FROM ALL_OBJECTS WHERE "
-        "OBJECT_TYPE IN ('TABLE','VIEW','MATERIALIZED VIEW','SEQUENCE','SYNONYM',"
-        "'PROCEDURE','FUNCTION','PACKAGE','PACKAGE BODY','TRIGGER','DBLINK','DB LINK','TYPE') "
-        "AND (%1) ORDER BY OWNER, OBJECT_TYPE").arg(predicates.join(QStringLiteral(" OR ")));
+    const auto buildQuery = [](const QVector<QPair<QString, QString>>& list, bool useUpper) {
+        QStringList predicates;
+        for (const auto& candidate : list) {
+            if (useUpper) {
+                predicates.append(QStringLiteral("(UPPER(OWNER)=UPPER('%1') "
+                                                 "AND UPPER(OBJECT_NAME)=UPPER('%2'))")
+                    .arg(quotedLiteral(candidate.first), quotedLiteral(candidate.second)));
+            } else {
+                predicates.append(QStringLiteral("(OWNER='%1' AND OBJECT_NAME='%2')")
+                    .arg(quotedLiteral(candidate.first.toUpper()),
+                         quotedLiteral(candidate.second.toUpper())));
+            }
+        }
+        return QStringLiteral(
+            "SELECT OWNER, OBJECT_NAME, OBJECT_TYPE, STATUS FROM ALL_OBJECTS WHERE "
+            "OBJECT_TYPE IN ('TABLE','VIEW','MATERIALIZED VIEW','SEQUENCE','SYNONYM',"
+            "'PROCEDURE','FUNCTION','PACKAGE','PACKAGE BODY','TRIGGER','DBLINK','DB LINK','TYPE') "
+            "AND (%1) ORDER BY OWNER, OBJECT_TYPE").arg(predicates.join(QStringLiteral(" OR ")));
+    };
     SessionError error;
-    const auto rows = query(sql, 4, generation, &error);
+    auto rows = query(buildQuery(candidates, false), 4, generation, &error);
+    if (error.message.isEmpty() && rows.isEmpty()) {
+        rows = query(buildQuery(candidates, true), 4, generation, &error);
+    }
     if (!error.message.isEmpty()) {
         emit failed(error, generation);
         return;
@@ -1246,6 +1240,38 @@ void MetadataService::resolveObjectReference(
             resolved.append(object);
         }
         if (!resolved.isEmpty()) break;
+    }
+    // Follow local synonyms to their underlying database object when available.
+    if (resolved.size() == 1 && resolved.front().key.type == DatabaseObjectType::Synonym) {
+        const ObjectKey& synonymKey = resolved.front().key;
+        SessionError synonymError;
+        const auto targets = query(QStringLiteral(
+            "SELECT TABLE_OWNER, TABLE_NAME, NVL(DB_LINK, '') FROM ALL_SYNONYMS "
+            "WHERE OWNER='%1' AND SYNONYM_NAME='%2'")
+                .arg(quotedLiteral(synonymKey.schema), quotedLiteral(synonymKey.name)),
+            3, generation, &synonymError);
+        if (synonymError.message.isEmpty() && !targets.isEmpty()) {
+            const QString targetOwner = targets.front().value(0).trimmed();
+            const QString targetName = targets.front().value(1).trimmed();
+            const QString dbLink = targets.front().value(2).trimmed();
+            if (!targetOwner.isEmpty() && !targetName.isEmpty() && dbLink.isEmpty()) {
+                const QVector<QPair<QString, QString>> targetCandidate{{targetOwner, targetName}};
+                const auto targetRows = query(buildQuery(targetCandidate, false), 4, generation, &synonymError);
+                if (synonymError.message.isEmpty() && !targetRows.isEmpty()) {
+                    QVector<MetadataObject> targetObjects;
+                    const bool hasPackage = std::any_of(targetRows.cbegin(), targetRows.cend(),
+                        [](const QStringList& row) {
+                            return metadataObjectType(row.value(2)) == DatabaseObjectType::Package;
+                        });
+                    for (const QStringList& row : targetRows) {
+                        const DatabaseObjectType type = metadataObjectType(row.value(2));
+                        if (hasPackage && type == DatabaseObjectType::PackageBody) continue;
+                        targetObjects.append({{profile_.id, row.value(0), type, row.value(1)}, row.value(3), {}});
+                    }
+                    if (!targetObjects.isEmpty()) resolved = std::move(targetObjects);
+                }
+            }
+        }
     }
     emit objectReferenceResolved(requestId, parts, resolved, generation);
 }
@@ -1509,8 +1535,8 @@ void MetadataService::loadMissingPackageBodies(QString schema, quint64 generatio
         "WHERE B.OWNER=P.OWNER AND B.OBJECT_NAME=P.OBJECT_NAME "
         "AND B.OBJECT_TYPE='PACKAGE BODY')");
     if (!schema.trimmed().isEmpty()) {
-        sql += QStringLiteral(" AND UPPER(P.OWNER)=UPPER('%1')")
-            .arg(quotedLiteral(schema.trimmed()));
+        sql += QStringLiteral(" AND P.OWNER='%1'")
+            .arg(quotedLiteral(schema.trimmed().toUpper()));
     }
     sql += QStringLiteral(" ORDER BY P.OWNER, P.OBJECT_NAME");
     SessionError error;
@@ -2380,6 +2406,31 @@ void MetadataService::compareObjectDdl(ConnectionProfile targetProfile,
         ? QStringLiteral("两个连接中的对象 DDL 一致。")
         : QStringLiteral("两个连接中的对象 DDL 存在差异。");
     emit objectDdlCompared(output, generation);
+}
+
+void MetadataService::checkCompileBlockers(
+        ProgramCompileRequest request, quint64 requestId, quint64 generation) {
+    QVector<QStringList> blockers;
+    const QStringList prefixes = DbaDiagnostics::extractTargetObjectPrefixes(
+        request.source, request.key.name);
+    const QString sql = DbaDiagnostics::blockingSessionsForObjectsSql(prefixes, 10);
+    if (!sql.isEmpty()) {
+        SessionError ignoredError;
+        const auto rows = query(sql, 7, generation, &ignoredError);
+        if (ignoredError.message.isEmpty()) blockers = rows;
+    }
+    emit compileBlockersReady(requestId, std::move(request), std::move(blockers), generation);
+}
+
+void MetadataService::closeSessionsAndCompile(
+        QVector<qint64> sessionIds, ProgramCompileRequest request, quint64 generation) {
+    for (qint64 sessionId : sessionIds) {
+        const QString sql = DbaDiagnostics::closeSessionSql(sessionId);
+        if (sql.isEmpty()) continue;
+        SessionError ignoredError;
+        (void)query(sql, 0, generation, &ignoredError);
+    }
+    compileProgram(std::move(request), generation);
 }
 
 void MetadataService::compileProgram(ProgramCompileRequest request, quint64 generation) {
@@ -3437,6 +3488,13 @@ void MetadataService::clearConnection() {
     objectListEnrichments_.clear();
     invalidAttributeObjects_.clear();
     if (connection_ != nullptr) {
+        sdint4 trxState = DSQL_TRX_COMPLETE;
+        sdint4 length = 0;
+        if (DSQL_SUCCEEDED(dpi_get_con_attr(connection_, DSQL_ATTR_TRX_STATE,
+                &trxState, static_cast<sdint4>(sizeof(trxState)), &length))
+                && trxState == DSQL_TRX_ACTIVE) {
+            dpi_commit(connection_);
+        }
         dpi_logout(connection_);
         dpi_free_con(connection_);
         connection_ = nullptr;

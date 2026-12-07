@@ -39,6 +39,9 @@ void stdoutJson(const QJsonObject& object) {
 
 }
 int main(int argc, char** argv) {
+    if (!qEnvironmentVariableIsSet("QT_ENABLE_REGEXP_JIT")) {
+        qputenv("QT_ENABLE_REGEXP_JIT", "0");
+    }
     QCoreApplication app(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("GzydDmTools"));
     QCoreApplication::setApplicationName(QStringLiteral("GzydDmTools"));

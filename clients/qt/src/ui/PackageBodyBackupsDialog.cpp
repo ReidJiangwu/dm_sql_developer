@@ -145,7 +145,7 @@ PackageBodyBackupsDialog::PackageBodyBackupsDialog(QWidget* parent, QString dire
                     record.value(QStringLiteral("time")).toString());
             const bool accepted = MessagePrompt::show(QMessageBox::Warning, this, QStringLiteral("删除本地暂存包体"),
                 detail, QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-                QStringLiteral("删除所选暂存"), QStringLiteral("保留暂存")) == QMessageBox::Yes;
+                QStringLiteral("删除"), QStringLiteral("取消")) == QMessageBox::Yes;
             QString error;
             if (selectionRequest != requestId_) {
                 status_->setText(QStringLiteral("确认期间数据库连接或所选记录已变化，未删除暂存。"));

@@ -35,13 +35,19 @@ enum class DmdbgRuntimeState {
 class DmdbgProtocol final {
 public:
     [[nodiscard]] static bool isPrompt(const QByteArray& output);
+    [[nodiscard]] static bool hasCommandPrompt(const QString& command, const QByteArray& output);
+    [[nodiscard]] static qsizetype breakpointListHeader(const QByteArray& output, qsizetype from);
     [[nodiscard]] static bool isPasswordPrompt(const QByteArray& output);
-    [[nodiscard]] static bool isRejectedResponse(const QByteArray& output);
+    [[nodiscard]] static bool hasSqlDiagnostic(const QByteArray& output);
+    [[nodiscard]] static bool requiresDebugStatement(const QByteArray& output);
+    [[nodiscard]] static bool isRejectedResponse(const QByteArray& output, bool breakpointCommand = false);
+    [[nodiscard]] static bool hasExecutionRejection(const QByteArray& output);
     [[nodiscard]] static DmdbgRuntimeState executionState(const QByteArray& output);
     [[nodiscard]] static DmdbgFrameInfo parsePausedLocation(const QString& response);
     [[nodiscard]] static DebuggerCapabilities capabilities(const QByteArray& help);
     [[nodiscard]] static QVector<DmdbgBreakpointInfo> parseBreakpoints(
         const QString& response);
+    [[nodiscard]] static int anonymousEntryBreakpoint(const QString& response, int* actualLine = nullptr);
     [[nodiscard]] static bool isDeferredBreakpoint(const QString& response);
     [[nodiscard]] static QVector<DmdbgFrameInfo> parseStack(const QString& response);
     [[nodiscard]] static QString parseVariableValue(const QString& response,

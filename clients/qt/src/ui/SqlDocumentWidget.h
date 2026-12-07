@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QTabBar>
+
 #include "../core/ConnectionProfile.h"
 #include "../data/MetadataTypes.h"
 #include "../data/SessionTypes.h"
@@ -23,6 +25,7 @@ class QAction;
 class QComboBox;
 class QCheckBox;
 class QEvent;
+class QGraphicsView;
 class QLabel;
 class QPlainTextEdit;
 class QLineEdit;
@@ -30,6 +33,7 @@ class QMenu;
 class QPushButton;
 class QSortFilterProxyModel;
 class QSplitter;
+class QStackedWidget;
 class QTableView;
 class QTableWidget;
 class QTabWidget;
@@ -47,6 +51,7 @@ class SqlDocumentWidget final : public QWidget {
     Q_OBJECT
     friend class SqlDocumentWidgetTestAccess;
     friend class UiAppearanceCatalogAccess;
+    friend class ErpSqlNavigationFixture;
 
 public:
     explicit SqlDocumentWidget(int documentNumber, QWidget* parent = nullptr);
@@ -124,7 +129,7 @@ private:
     void rememberEditorHistory();
     void navigateEditorHistory(int delta);
     void updateEditorHistoryActions();
-    bool executeSql(QString sql, int documentStart = 0, bool preserveOutput = false);
+    bool executeSql(QString sql, int documentStart = 0, bool preserveOutput = false, bool requestPlan = false);
     void executeScript(const QString& sql, int documentStart);
     void executeNextQueuedStatement();
     void rerunResult(int resultIndex);
@@ -143,12 +148,21 @@ private:
         qint64 rows, bool success, int errorCode, const QString& error, bool isPlan,
         quint64 executionId = 0, quint64 sessionEpoch = 0, const QString& failureDetail = {});
     void rebuildPlanTree();
+    void updatePlanView();
+    void rebuildPlanGraph();
+    [[nodiscard]] QString planDisplayText() const;
+    int addPlanResultPage(const ResultSetIdentity& identity, int resultIndex);
+    void selectPlanResultPage(int index);
+    void resetPlanResults();
+    [[nodiscard]] qint64 planRowsForExecution(quint64 executionId) const;
     void setStatistic(const QString& name, const QString& value);
     QueryResultModel* modelForResult(int resultIndex, const QStringList& columns);
     void updateContextLabels();
     void updateResultSummary();
     void setOutputExpanded(bool expanded);
+    void rememberOutputSplitSizes();
     void revealOutput(int page);
+    void focusGridFailure(int resultIndex, int sourceRow, int column, bool edit = false);
     void applyResultPage(int resultIndex);
     [[nodiscard]] int resultPageSize() const;
     void fitFirstBatchColumns(int resultIndex);
@@ -159,7 +173,10 @@ private:
     void findNext(bool resultGrid, bool backward);
     void replaceCurrentMatch(bool resultGrid);
     void replaceAllMatches(bool resultGrid);
+    void prepareBindOutputCells(const QVector<EditCellValue>& values, quint64 executionId);
     [[nodiscard]] bool ensureBindRows(const QStringList& names);
+    void showBindRows(const QStringList& names);
+    void fitBindTableHeight();
     [[nodiscard]] bool collectBindValues(
         const QStringList& names, QVector<EditCellValue>* values, QString* error) const;
     void resetExecutionOutput(bool executionStarting = true);
@@ -168,6 +185,8 @@ private:
     [[nodiscard]] QVector<RowChange> pendingChanges() const;
 
     QSplitter* splitter_ = nullptr;
+    void syncQueryNavigation();
+    QTabBar* queryNavigation_ = nullptr;
     QTabWidget* outputTabs_ = nullptr;
     QWidget* outputPane_ = nullptr;
     QWidget* outputHeader_ = nullptr;
@@ -193,6 +212,20 @@ private:
     QTableView* planTable_ = nullptr;
     QTreeWidget* planTree_ = nullptr;
     QueryResultModel* planModel_ = nullptr;
+    struct PlanResultPage {
+        ResultSetIdentity identity;
+        int resultIndex = 0;
+        QueryResultModel* model = nullptr;
+        QTableView* table = nullptr;
+    };
+    enum class PlanView { Table, Graph, Text, Raw };
+    PlanView planView_ = PlanView::Table;
+    QTabBar* planTabs_ = nullptr;
+    QStackedWidget* planViews_ = nullptr;
+    QStackedWidget* planRawResults_ = nullptr;
+    QGraphicsView* planGraph_ = nullptr;
+    QPlainTextEdit* planText_ = nullptr;
+    QVector<PlanResultPage> planResults_;
     QTableWidget* statistics_ = nullptr;
     QTableWidget* runtimeErrors_ = nullptr;
     QTableWidget* sessionEvents_ = nullptr;
@@ -220,6 +253,7 @@ private:
     QWidget* bindPanel_ = nullptr;
     QTableWidget* bindTable_ = nullptr;
     QLabel* bindStatus_ = nullptr;
+    QTimer* bindPanelRefresh_ = nullptr;
     QAction* executeAction_ = nullptr;
     QAction* executeAllAction_ = nullptr;
     QAction* executePlanAction_ = nullptr;
@@ -285,6 +319,8 @@ private:
     QString stateDetail_ = QStringLiteral("未连接");
     QString databaseVersion_;
     bool databaseTransactionPending_ = false;
+    bool gridRollbackUnconfirmed_ = false;
+    bool gridSavePending_ = false;
     bool transactionSessionInvalid_ = false;
     bool transactionOutcomeUnknown_ = false;
     bool rollbackGridAfterTransaction_ = false;

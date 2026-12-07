@@ -306,7 +306,7 @@ void OperationLogPanel::setupUi() {
     connect(purgeButton, &QPushButton::clicked, this, [this]() {
         if (MessagePrompt::show(QMessageBox::Question, this, QStringLiteral("清理操作日志"),
                 QStringLiteral("确定清理全部本机操作日志吗？此操作不可撤销。"), QMessageBox::Yes | QMessageBox::No, QMessageBox::No,
-            QStringLiteral("清空全部日志"), QStringLiteral("保留日志"))
+            QStringLiteral("清空"), QStringLiteral("取消"))
             != QMessageBox::Yes) return;
         QString error;
         if (!logStore_.clear(&error)) {

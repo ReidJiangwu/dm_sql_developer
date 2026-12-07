@@ -97,6 +97,17 @@ struct RuntimeErrorFrame {
     QString message;
     bool schemaInferred = false;
     QStringList referenceParts;
+    bool debugPause = false;
+    quint64 debugNavigationToken = 0;
+};
+
+struct TestRoutineCall {
+    QString level;
+    QString caller;
+    QString method;
+    QString instructionOffset;
+    QString count;
+    QString elapsedMs;
 };
 
 struct TestExecutionResult {
@@ -108,6 +119,8 @@ struct TestExecutionResult {
     int errorCode = 0;
     QString errorMessage;
     QVector<RuntimeErrorFrame> errorFrames;
+    QVector<TestRoutineCall> routineCalls;
+    QString routineCallStatus;
 
     [[nodiscard]] bool transactionDecisionRequired() const {
         return testTransactionDecisionRequired(transactionState);

@@ -38,6 +38,9 @@ private:
     QSet<int> folded_;
 };
 
+class QShortcut;
+class QShowEvent;
+
 class JsonDocumentEditor final : public QWidget {
     Q_OBJECT
 public:
@@ -51,18 +54,24 @@ public:
     void setInputLocked(bool locked);
     void setPlaceholderText(const QString& text) { source_->setPlaceholderText(text); }
     void addResultTab(QWidget* widget, const QString& title);
+    void showFindPanel();
+    [[nodiscard]] bool isSourceTabActive() const;
 protected:
     void changeEvent(QEvent* event) override;
+    void showEvent(QShowEvent* event) override;
 signals:
     void changed();
 private:
     void validate();
     void acceptResult(quint64 revision, JsonWorkbench::Result result);
     void populateNode(QTreeWidgetItem* item);
+    void filterStructureTree(const QString& term);
+    [[nodiscard]] QString jsonPointerForNode(int index) const;
     void find(bool backwards);
     void replaceText(const QString& text);
     JsonSourceEditor* source_;
     QTreeWidget* tree_;
+    QLineEdit* structureFilter_ = nullptr;
     QTabWidget* tabs_;
     QLabel* status_;
     QLabel* matchCount_;
@@ -71,6 +80,7 @@ private:
     QTimer* timer_;
     QToolBar* actions_ = nullptr;
     QWidget* findPanel_ = nullptr;
+    QShortcut* findShortcut_ = nullptr;
     JsonSyntaxHighlighter* highlighter_ = nullptr;
     QString original_, baseline_;
     JsonWorkbench::Result parsed_;

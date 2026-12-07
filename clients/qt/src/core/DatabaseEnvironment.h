@@ -57,6 +57,7 @@ struct EnvironmentDifference {
     EnvironmentSeverity severity = EnvironmentSeverity::Info;
     QString description;
     QString details;
+    QString comparisonContext;
     QString synchronization;
     QString judgement;
     EnvironmentParameter parameter;

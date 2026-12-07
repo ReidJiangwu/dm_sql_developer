@@ -5,6 +5,7 @@
 #include "DmdbgTerminalDecoder.h"
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
 
@@ -33,6 +34,8 @@ public:
     [[nodiscard]] DmdbgProcessState state() const;
     [[nodiscard]] DmdbgRuntimeState runtimeState() const;
     [[nodiscard]] bool isReady() const;
+    [[nodiscard]] QString pendingCommand() const { return pendingCommand_; }
+    [[nodiscard]] bool hasVerifiedBreakpointList() const { return !verifiedBreakpointList_.isEmpty(); }
     [[nodiscard]] bool hasActiveBreakpoints() const;
 
     void start(QString executable, QString server, QString user, QByteArray password);
@@ -53,6 +56,8 @@ public:
     void stop();
 
 signals:
+    void breakpointWaitNotice(QString detail);
+    void executionWaitNotice(QString detail);
     void stateChanged(DmdbgProcessState state, QString detail);
     void runtimeStateChanged(DmdbgRuntimeState state);
     void ready(DebuggerCapabilities capabilities);
@@ -81,14 +86,18 @@ private:
     };
 
     void consumeOutput();
+    [[nodiscard]] bool hasPendingResponsePrompt(qsizetype& listStart);
+    void completeResponse(qsizetype listStart);
     void advanceLogin();
     void consumeStopOutput();
     void beginKill();
     void beginQuit();
     [[nodiscard]] bool executionCommandPending() const;
+    [[nodiscard]] bool pausedCommandPending() const;
     void sendLine(const QByteArray& value);
     void sendCommand(QString name, QByteArray command);
     void armTimeout(int timeoutMs, const QString& operation);
+    void handleTimeout();
     void fail(const QString& detail);
     void clearPassword();
     void clearResponse();
@@ -106,9 +115,13 @@ private:
     QString user_;
     QString pendingCommand_;
     QString timeoutOperation_;
+    QElapsedTimer commandElapsed_;
     bool activeBreakpoints_ = false;
     bool deferredBreakpoints_ = false;
     bool terminalTransport_ = false;
+    bool breakpointWaitNotified_ = false;
+    qsizetype breakpointProbeOffset_ = -1;
+    QString verifiedBreakpointList_;
     DmdbgTerminalDecoder terminalDecoder_;
     qsizetype responseBytes_ = 0;
 };

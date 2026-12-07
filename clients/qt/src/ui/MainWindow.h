@@ -18,6 +18,7 @@
 #include <QVector>
 #include <QVariantMap>
 #include <memory>
+#include <optional>
 class QTextDocument;
 class QLockFile;
 struct ConnectionListMove;
@@ -90,6 +91,7 @@ public:
     [[nodiscard]] bool selfTestSnippetDock();
     [[nodiscard]] bool selfTestNavigationViews();
     [[nodiscard]] bool selfTestApplicationDisconnect();
+    [[nodiscard]] bool selfTestApplicationConnectionSwitch();
     [[nodiscard]] bool selfTestApplicationRoleSwitch();
     [[nodiscard]] bool selfTestBatchClose(const QString& scenario);
     [[nodiscard]] bool selfTestWorkspaceHistory(const QString& scenario);
@@ -107,7 +109,6 @@ public:
 
 private:
     bool migrateLegacyDataOnClose_ = false;
-    bool migrateLegacyHistoryOnClose_ = false;
     bool legacyMigrationPreviewRunning_ = false;
     void requestLegacyDataMigration();
 
@@ -208,6 +209,9 @@ private:
     void updateCursorStatus();
     void updateDocumentActions();
     void scheduleDocumentActionsUpdate();
+    void scheduleProgramEditorActions();
+    void updateEditingActions(bool inspectBlockComment = false);
+    QTimer* programEditorActionTimer_ = nullptr;
     bool documentActionsUpdatePending_ = false;
     void updateContextToolBar();
     void updateSessionStatus();
@@ -493,6 +497,7 @@ private:
     ConnectionProfile metadataProfile_;
     ConnectionProfile pendingMetadataProfile_;
     QString failedMetadataProfileId_;
+    bool failedMetadataConnectionLost_ = false;
     QDateTime metadataLastHealthyAt_;
     QString metadataHealthFailure_;
     QString metadataProbeWarning_;
@@ -503,6 +508,8 @@ private:
     // reuse a password that was already validated for the active connection.
     QHash<QString, QByteArray> sessionCredentials_;
     quint64 metadataGeneration_ = 0;
+    quint64 debugNavigationToken_ = 0;
+    QPointer<TestDocumentWidget> debugNavigationOwner_;
     quint64 objectSearchRequestId_ = 0;
     quint64 pendingMetadataGeneration_ = 0;
     quint64 nextMetadataGeneration_ = 0;
@@ -515,8 +522,16 @@ private:
     bool objectTreeBackgroundPreloadActive_ = false;
     quint64 nextObjectTreeLoadId_ = 1;
     QHash<QString, QVector<MetadataObject>> objectTreeObjectCache_;
+    struct DeferredObjectDrill {
+        QPointer<QObject> source;
+        ObjectKey context;
+        QStringList parts;
+    };
     QHash<quint64, QPointer<QObject>> pendingObjectDrills_;
+    std::optional<DeferredObjectDrill> deferredObjectDrill_;
     quint64 nextObjectDrillRequest_ = 1;
+    QHash<quint64, QPointer<ProgramDocumentWidget>> pendingCompilePrechecks_;
+    quint64 nextCompilePrecheckRequest_ = 1;
     QStringList completionWords_;
     ObjectKey pendingTestDataKey_;
     int editorFontSize_ = 12;
